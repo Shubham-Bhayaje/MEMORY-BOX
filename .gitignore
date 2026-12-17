@@ -49,3 +49,8 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Local heap dumps, generated knowledge graph, and release APK binaries
+*.hprof
+graphify-out/
+releases/*.apk

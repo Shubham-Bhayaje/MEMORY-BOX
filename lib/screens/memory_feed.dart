@@ -8,9 +8,17 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 import '../theme/app_theme.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../services/home_widget_service.dart';
+import '../services/reminder_service.dart';
 import '../utils/error_handler.dart';
 import '../utils/input_validator.dart';
+import '../utils/memory_resurfacer.dart';
+import '../utils/memory_text_utils.dart';
 import 'add_memory_sheet.dart';
+import 'collections_page.dart';
+import 'map_view_page.dart';
+import 'memory_preview_page.dart';
+import 'share_card_page.dart';
 
 class MemoryFeed extends StatefulWidget {
   final VoidCallback? onMemoriesChanged;
@@ -28,7 +36,7 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
   final stt.SpeechToText _speechToText = stt.SpeechToText();
 
   List<Memory> _memories = [];
-  List<Memory> _onThisDayMemories = [];
+  List<ResurfacedMemory> _onThisDayMemories = [];
   bool _dismissedOnThisDay = false;
   bool _isLoading = true;
 
@@ -166,9 +174,9 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
         type: _filterType == 'all' ? null : _filterType,
       );
 
-      List<Memory> onThisDay = [];
+      List<ResurfacedMemory> onThisDay = [];
       if (_filterType == 'all' && query.trim().isEmpty) {
-        onThisDay = await _dbHelper.getOnThisDayMemories();
+        onThisDay = await _dbHelper.getResurfacedHighlights();
       }
 
       if (!mounted) return;
@@ -191,12 +199,30 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
   Future<void> _togglePin(Memory memory) async {
     final newPinned = !memory.isPinned;
     await _dbHelper.togglePin(memory.id, newPinned);
+    unawaited(HomeWidgetService.instance.refreshWidget());
     await loadMemories(showLoader: false);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           newPinned ? 'Memory pinned to top.' : 'Memory unpinned.',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _toggleDontResurface(Memory memory) async {
+    final newValue = !memory.dontResurface;
+    await _dbHelper.toggleDontResurface(memory.id, newValue);
+    await loadMemories(showLoader: false);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          newValue
+              ? 'Hidden from "From your past" and Recall suggestions.'
+              : 'Memory can resurface again.',
         ),
         duration: const Duration(seconds: 2),
       ),
@@ -217,6 +243,10 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
 
     try {
       await _dbHelper.deleteMemory(memory.id);
+      if (memory.reminderAt != null) {
+        await ReminderService.instance.cancelReminder(memory.id);
+      }
+      unawaited(HomeWidgetService.instance.refreshWidget());
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
@@ -226,6 +256,14 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
             label: 'Undo',
             onPressed: () async {
               await _dbHelper.insertMemory(memory);
+              if (memory.reminderAt != null) {
+                await ReminderService.instance.scheduleReminder(
+                  memoryId: memory.id,
+                  title: memory.title,
+                  reminderAt: memory.reminderAt!,
+                );
+              }
+              unawaited(HomeWidgetService.instance.refreshWidget());
               if (mounted) loadMemories(showLoader: false);
             },
           ),
@@ -242,6 +280,26 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> openMemoryById(String id) async {
+    final memory = await _dbHelper.getMemoryById(id);
+    if (!mounted || memory == null) return;
+    _previewMemory(memory);
+  }
+
+  Future<void> _previewMemory(Memory memory) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MemoryPreviewPage(
+          memory: memory,
+          onChanged: () => loadMemories(showLoader: false),
+        ),
+      ),
+    );
+    if (mounted) {
+      loadMemories(showLoader: false);
+    }
+  }
+
   void _editMemory(Memory memory) {
     showModalBottomSheet(
       context: context,
@@ -249,6 +307,7 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
       backgroundColor: Colors.transparent,
       builder: (ctx) => AddMemorySheet(
         memoryToEdit: memory,
+        onOpenRelated: _editMemory,
         onMemoryAdded: () {
           loadMemories(showLoader: false);
         },
@@ -307,27 +366,28 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
         Expanded(
           child: Stack(
             children: [
-              Positioned(
-                left: 43,
-                top: 0,
-                bottom: 0,
-                child: Container(
-                  width: 2,
-                  decoration: const BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Colors.transparent,
-                        AppTheme.surfaceVariant,
-                        AppTheme.surfaceVariant,
-                        Colors.transparent,
-                      ],
-                      stops: [0.0, 0.1, 0.9, 1.0],
+              if (!_isLoading && _errorMessage == null && _memories.isNotEmpty)
+                Positioned(
+                  left: 43,
+                  top: 0,
+                  bottom: 0,
+                  child: Container(
+                    width: 2,
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.transparent,
+                          AppTheme.surfaceVariant,
+                          AppTheme.surfaceVariant,
+                          Colors.transparent,
+                        ],
+                        stops: [0.0, 0.1, 0.9, 1.0],
+                      ),
                     ),
                   ),
                 ),
-              ),
               AnimatedSwitcher(
                 duration: const Duration(milliseconds: 220),
                 child: _isLoading
@@ -351,7 +411,7 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                         20,
                                         8,
                                         20,
-                                        92,
+                                        32,
                                       ),
                                       itemCount: _memories.length +
                                           (showOnThisDay ? 1 : 0),
@@ -383,136 +443,163 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(32),
-          border: Border.all(
-            color: AppTheme.outlineVariant.withValues(alpha: 0.5),
-            width: 1.0,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
-            ),
-          ],
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(left: 6, right: 8),
-              child: Icon(
-                Icons.search_rounded,
-                color: _isListening ? AppTheme.typeVoice : AppTheme.outline,
-                size: 22,
-              ),
-            ),
-            Expanded(
-              child: TextField(
-                controller: _searchController,
-                onChanged: _onSearchChanged,
-                textInputAction: TextInputAction.search,
-                style: GoogleFonts.inter(
-                  fontSize: 15,
-                  color: AppTheme.onSurface,
-                ),
-                decoration: InputDecoration(
-                  isDense: true,
-                  filled: false,
-                  fillColor: Colors.transparent,
-                  hintText: _isListening
-                      ? 'Listening...'
-                      : 'Search memories, tags, or words...',
-                  hintStyle: GoogleFonts.inter(
-                    color: _isListening
-                        ? AppTheme.typeVoice
-                        : AppTheme.onSurfaceVariant.withValues(alpha: 0.6),
-                    fontSize: 15,
-                  ),
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  disabledBorder: InputBorder.none,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 2,
-                    vertical: 10,
-                  ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceContainerLowest,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: AppTheme.outlineVariant,
+                  width: 1.0,
                 ),
               ),
-            ),
-            const SizedBox(width: 6),
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 200),
-              transitionBuilder: (child, anim) =>
-                  ScaleTransition(scale: anim, child: child),
-              child: hasText
-                  ? IconButton(
-                      key: const ValueKey('clear-search'),
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 36,
-                        minHeight: 36,
-                      ),
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        size: 20,
-                        color: AppTheme.outline,
-                      ),
-                      tooltip: 'Clear search',
-                      onPressed: () {
-                        _searchController.clear();
-                        _onSearchChanged('');
-                      },
-                    )
-                  : AnimatedBuilder(
-                      key: const ValueKey('voice-search'),
-                      animation: _micPulseController,
-                      builder: (context, _) {
-                        return Container(
-                          width: 36,
-                          height: 36,
-                          decoration: _isListening
-                              ? BoxDecoration(
-                                  color: AppTheme.typeVoice.withValues(
-                                    alpha: 0.2 + _micPulseController.value * 0.3,
-                                  ),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: AppTheme.typeVoice,
-                                    width: 1.5,
-                                  ),
-                                )
-                              : BoxDecoration(
-                                  color: AppTheme.primaryContainer
-                                      .withValues(alpha: 0.15),
-                                  shape: BoxShape.circle,
-                                ),
-                          child: IconButton(
-                            padding: EdgeInsets.zero,
-                            icon: Icon(
-                              _isListening
-                                  ? Icons.stop_rounded
-                                  : Icons.mic_rounded,
-                              color: _isListening
-                                  ? AppTheme.typeVoice
-                                  : AppTheme.primary,
-                              size: 19,
-                            ),
-                            tooltip: _isListening
-                                ? 'Stop listening'
-                                : 'Voice search',
-                            onPressed: _toggleVoiceSearch,
-                          ),
-                        );
-                      },
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6, right: 8),
+                    child: Icon(
+                      Icons.search_rounded,
+                      color: _isListening ? AppTheme.typeVoice : AppTheme.outline,
+                      size: 22,
                     ),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: _searchController,
+                      onChanged: _onSearchChanged,
+                      textInputAction: TextInputAction.search,
+                      style: GoogleFonts.newsreader(
+                        fontSize: 15,
+                        color: AppTheme.onSurface,
+                      ),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        filled: false,
+                        fillColor: Colors.transparent,
+                        hintText: _isListening
+                            ? 'Listening...'
+                            : 'Search memories...',
+                        hintStyle: GoogleFonts.newsreader(
+                          color: _isListening
+                              ? AppTheme.typeVoice
+                              : AppTheme.onSurfaceVariant.withValues(alpha: 0.6),
+                          fontSize: 15,
+                        ),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 2,
+                          vertical: 10,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 200),
+                    transitionBuilder: (child, anim) =>
+                        ScaleTransition(scale: anim, child: child),
+                    child: hasText
+                        ? IconButton(
+                            key: const ValueKey('clear-search'),
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 36,
+                              minHeight: 36,
+                            ),
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              size: 20,
+                              color: AppTheme.outline,
+                            ),
+                            tooltip: 'Clear search',
+                            onPressed: () {
+                              _searchController.clear();
+                              _onSearchChanged('');
+                            },
+                          )
+                        : AnimatedBuilder(
+                            key: const ValueKey('voice-search'),
+                            animation: _micPulseController,
+                            builder: (context, _) {
+                              return Container(
+                                width: 36,
+                                height: 36,
+                                decoration: _isListening
+                                    ? BoxDecoration(
+                                        color: AppTheme.typeVoice.withValues(
+                                          alpha:
+                                              0.2 + _micPulseController.value * 0.3,
+                                        ),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: AppTheme.typeVoice,
+                                          width: 1.5,
+                                        ),
+                                      )
+                                    : BoxDecoration(
+                                        color: AppTheme.primaryContainer
+                                            .withValues(alpha: 0.15),
+                                        shape: BoxShape.circle,
+                                      ),
+                                child: IconButton(
+                                  padding: EdgeInsets.zero,
+                                  icon: Icon(
+                                    _isListening
+                                        ? Icons.stop_rounded
+                                        : Icons.mic_rounded,
+                                    color: _isListening
+                                        ? AppTheme.typeVoice
+                                        : AppTheme.primary,
+                                    size: 19,
+                                  ),
+                                  tooltip: _isListening
+                                      ? 'Stop listening'
+                                      : 'Voice search',
+                                  onPressed: _toggleVoiceSearch,
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
             ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 10),
+          Semantics(
+            button: true,
+            label: 'Capture a new memory',
+            child: Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: AppTheme.fabGradient,
+                boxShadow: AppTheme.softShadow,
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: _openCapture,
+                  child: const Icon(
+                    Icons.add_rounded,
+                    color: Colors.white,
+                    size: 26,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -533,7 +620,54 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
           _buildFilterChip('photo', 'Photos'),
           const SizedBox(width: 8),
           _buildFilterChip('screenshot', 'Screenshots'),
+          const SizedBox(width: 10),
+          _buildNavPill(
+            icon: Icons.collections_bookmark_outlined,
+            label: 'Collections',
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const CollectionsPage()),
+            ),
+          ),
+          const SizedBox(width: 8),
+          _buildNavPill(
+            icon: Icons.map_outlined,
+            label: 'Map',
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const MapViewPage()),
+            ),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildNavPill({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: AppTheme.primary.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          border: Border.all(color: AppTheme.primary.withValues(alpha: 0.2)),
+        ),
+        alignment: Alignment.center,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: AppTheme.primary),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: AppTheme.labelCaps.copyWith(color: AppTheme.primary),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -550,16 +684,22 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
         loadMemories(showLoader: false);
       },
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
           color: bgColor,
-          borderRadius: BorderRadius.circular(AppTheme.radiusFull),
+          borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+          border: Border.all(
+            color: isSelected ? AppTheme.secondary : AppTheme.outlineVariant,
+          ),
         ),
         alignment: Alignment.center,
         child: Text(
           label,
-          style: AppTheme.labelCaps.copyWith(color: textColor),
+          style: AppTheme.labelCaps.copyWith(
+            color: textColor,
+            fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+          ),
         ),
       ),
     );
@@ -570,18 +710,11 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
       padding: const EdgeInsets.only(bottom: 24),
       child: Container(
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [
-              AppTheme.secondary.withValues(alpha: 0.12),
-              AppTheme.primary.withValues(alpha: 0.06),
-            ],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(16),
+          color: AppTheme.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: AppTheme.secondary.withValues(alpha: 0.25),
-            width: 1.2,
+            color: AppTheme.outlineVariant,
+            width: 1.0,
           ),
         ),
         padding: const EdgeInsets.all(16),
@@ -610,15 +743,17 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'On This Day',
-                          style: GoogleFonts.inter(
+                          _isTrueAnniversary() ? 'On This Day' : 'From your past',
+                          style: GoogleFonts.newsreader(
                             fontSize: 15,
                             fontWeight: FontWeight.w700,
                             color: AppTheme.primary,
                           ),
                         ),
                         Text(
-                          'Rediscover past memories & ideas',
+                          _isTrueAnniversary()
+                              ? 'Saved on this date in a past year'
+                              : 'Daily curated highlights & milestones',
                           style: AppTheme.bodyMd.copyWith(
                             fontSize: 11,
                             color: AppTheme.onSurfaceVariant,
@@ -645,10 +780,11 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                 itemCount: _onThisDayMemories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),
                 itemBuilder: (context, idx) {
-                  final memory = _onThisDayMemories[idx];
-                  final timeAgo = _formatTimeAgo(memory.createdAt);
+                  final highlight = _onThisDayMemories[idx];
+                  final memory = highlight.memory;
+                  final timeAgo = highlight.label;
                   return InkWell(
-                    onTap: () => _editMemory(memory),
+                    onTap: () => _previewMemory(memory),
                     borderRadius: BorderRadius.circular(12),
                     child: Container(
                       width: 200,
@@ -727,23 +863,8 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
     );
   }
 
-  String _formatTimeAgo(DateTime date) {
-    final now = DateTime.now();
-    final difference = now.difference(date);
-    if (difference.inDays >= 365) {
-      final years = (difference.inDays / 365).floor();
-      return '$years ${years == 1 ? 'year' : 'years'} ago';
-    } else if (difference.inDays >= 30) {
-      final months = (difference.inDays / 30).floor();
-      return '$months ${months == 1 ? 'month' : 'months'} ago';
-    } else if (difference.inDays >= 7) {
-      final weeks = (difference.inDays / 7).floor();
-      return '$weeks ${weeks == 1 ? 'week' : 'weeks'} ago';
-    } else if (difference.inDays > 0) {
-      return '${difference.inDays} days ago';
-    } else {
-      return 'Today';
-    }
+  bool _isTrueAnniversary() {
+    return _onThisDayMemories.any((h) => h.isAnniversary);
   }
 
   Widget _buildLoadingSkeleton() {
@@ -853,19 +974,19 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
       emptyDesc = 'Try a different word, tag, or clear the filters.';
     } else if (_filterType == 'all') {
       emptyTitle = 'Start your memory box';
-      emptyDesc = 'Save notes, voice thoughts, photos, screenshots, and links as soon as they happen.';
+      emptyDesc = 'Save notes, voice thoughts, photos, and screenshots as soon as they happen.';
     } else if (_filterType == 'voice') {
       emptyTitle = 'No voice notes yet';
-      emptyDesc = 'Tap + to record a quick voice thought.';
+      emptyDesc = 'Tap the button below to record a quick voice thought.';
     } else if (_filterType == 'photo') {
       emptyTitle = 'No photos yet';
-      emptyDesc = 'Tap + to capture or pick a photo.';
+      emptyDesc = 'Tap the button below to capture or pick a photo.';
     } else if (_filterType == 'screenshot') {
       emptyTitle = 'No screenshots yet';
-      emptyDesc = 'Tap + to capture a screenshot.';
+      emptyDesc = 'Tap the button below to capture a screenshot.';
     } else {
       emptyTitle = 'No $_filterType memories yet';
-      emptyDesc = 'Tap + to add your first $_filterType memory.';
+      emptyDesc = 'Tap the button below to add your first $_filterType memory.';
     }
 
     return Center(
@@ -981,7 +1102,7 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                           child: Material(
                             color: Colors.transparent,
                             child: InkWell(
-                              onTap: () => _editMemory(memory),
+                              onTap: () => _previewMemory(memory),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
@@ -991,9 +1112,12 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
                                         Expanded(
-                                          child: Row(
+                                          child: Wrap(
+                                            spacing: 8,
+                                            runSpacing: 4,
+                                            crossAxisAlignment: WrapCrossAlignment.center,
                                             children: [
-                                              if (memory.isPinned) ...[
+                                              if (memory.isPinned)
                                                 Container(
                                                   padding: const EdgeInsets.symmetric(
                                                     horizontal: 6,
@@ -1015,29 +1139,93 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                                       ),
                                                       const SizedBox(width: 3),
                                                       Text(
-                                                        'PINNED',
+                                                        'Pinned',
                                                         style: AppTheme.labelCaps
                                                             .copyWith(
                                                               color: AppTheme
                                                                   .secondary,
-                                                              fontSize: 9.5,
+                                                              fontSize: 10.5,
                                                               fontWeight:
-                                                                  FontWeight.w700,
+                                                                  FontWeight.w600,
                                                             ),
                                                       ),
                                                     ],
                                                   ),
                                                 ),
-                                                const SizedBox(width: 8),
-                                              ],
-                                              Flexible(
-                                                child: Text(
-                                                  dateStr.toUpperCase(),
-                                                  style: AppTheme.labelCaps.copyWith(
-                                                    color: AppTheme.outline,
+                                              if (memory.dontResurface)
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                    vertical: 2,
                                                   ),
-                                                  maxLines: 1,
-                                                  overflow: TextOverflow.ellipsis,
+                                                  decoration: BoxDecoration(
+                                                    color: AppTheme.outline
+                                                        .withValues(alpha: 0.14),
+                                                    borderRadius:
+                                                        BorderRadius.circular(4),
+                                                  ),
+                                                  child: Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      const Icon(
+                                                        Icons.visibility_off_outlined,
+                                                        size: 11,
+                                                        color: AppTheme.onSurfaceVariant,
+                                                      ),
+                                                      const SizedBox(width: 3),
+                                                      Text(
+                                                        'No resurface',
+                                                        style: AppTheme.labelCaps
+                                                            .copyWith(
+                                                              color: AppTheme
+                                                                  .onSurfaceVariant,
+                                                              fontSize: 9.5,
+                                                              fontWeight:
+                                                                  FontWeight.w600,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              if (memory.reminderAt != null)
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                    vertical: 2,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: AppTheme.secondary
+                                                        .withValues(alpha: 0.1),
+                                                    borderRadius:
+                                                        BorderRadius.circular(4),
+                                                  ),
+                                                  child: Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      const Icon(
+                                                        Icons.notifications_active_rounded,
+                                                        size: 11,
+                                                        color: AppTheme.secondary,
+                                                      ),
+                                                      const SizedBox(width: 3),
+                                                      Text(
+                                                        DateFormat('MMM d, h:mm a')
+                                                            .format(memory.reminderAt!),
+                                                        style: AppTheme.labelCaps
+                                                            .copyWith(
+                                                              color: AppTheme.secondary,
+                                                              fontSize: 9.5,
+                                                              fontWeight: FontWeight.w700,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              Text(
+                                                dateStr,
+                                                style: AppTheme.labelCaps.copyWith(
+                                                  color: AppTheme.outline,
+                                                  fontSize: 11,
                                                 ),
                                               ),
                                             ],
@@ -1053,8 +1241,16 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                           onSelected: (val) {
                                             if (val == 'edit') {
                                               _editMemory(memory);
+                                            } else if (val == 'share') {
+                                              Navigator.of(context).push(
+                                                MaterialPageRoute(
+                                                  builder: (_) => ShareCardPage(memory: memory),
+                                                ),
+                                              );
                                             } else if (val == 'pin') {
                                               _togglePin(memory);
+                                            } else if (val == 'resurface') {
+                                              _toggleDontResurface(memory);
                                             } else if (val == 'delete') {
                                               _deleteMemory(memory);
                                             }
@@ -1073,6 +1269,36 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                                   ),
                                                   const SizedBox(width: 8),
                                                   Text(memory.isPinned ? 'Unpin' : 'Pin to top'),
+                                                ],
+                                              ),
+                                            ),
+                                            PopupMenuItem(
+                                              value: 'resurface',
+                                              child: Row(
+                                                children: [
+                                                  Icon(
+                                                    memory.dontResurface
+                                                        ? Icons.visibility_outlined
+                                                        : Icons.visibility_off_outlined,
+                                                    size: 18,
+                                                    color: AppTheme.onSurfaceVariant,
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    memory.dontResurface
+                                                        ? 'Allow resurfacing'
+                                                        : "Don't resurface",
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            const PopupMenuItem(
+                                              value: 'share',
+                                              child: Row(
+                                                children: [
+                                                  Icon(Icons.ios_share_rounded, size: 18, color: AppTheme.primary),
+                                                  SizedBox(width: 8),
+                                                  Text('Share as Card'),
                                                 ],
                                               ),
                                             ),
@@ -1202,46 +1428,114 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                     ),
                                   Padding(
                                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          memory.title,
-                                          style: AppTheme.titleSm.copyWith(fontSize: 15.5),
-                                        ),
-                                        if (memory.content.isNotEmpty) ...[
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            memory.content,
-                                            style: AppTheme.bodyMd.copyWith(color: AppTheme.onSurfaceVariant),
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                        ],
-                                        if (memory.aiAnalysis != null && memory.aiAnalysis!.description.isNotEmpty) ...[
-                                          const SizedBox(height: 12),
-                                          AppTheme.glassContainer(
-                                            padding: const EdgeInsets.all(12),
-                                            radius: 8,
-                                            child: Row(
-                                              crossAxisAlignment: CrossAxisAlignment.start,
-                                              children: [
-                                                const Icon(Icons.auto_awesome, color: AppTheme.secondary, size: 16),
-                                                const SizedBox(width: 8),
-                                                Expanded(
-                                                  child: Text(
-                                                    memory.aiAnalysis!.description,
-                                                    style: AppTheme.bodyMd.copyWith(
-                                                      color: AppTheme.onSurfaceVariant,
-                                                      fontStyle: FontStyle.italic,
+                                    child: Builder(
+                                      builder: (_) {
+                                        final rawTitle = memory.title.trim();
+                                        final rawContent = memory.content.trim();
+                                        final aiDesc = memory.aiAnalysis?.description.trim() ?? '';
+                                        final isUntitled = rawTitle.isEmpty ||
+                                            rawTitle.toLowerCase().startsWith('untitled') ||
+                                            rawTitle.toLowerCase() == 'auto-captured screenshot';
+                                        final cleanedTitle = isUntitled
+                                            ? MemoryTextUtils.cleanSubjectTitle(
+                                                memory.aiAnalysis?.title.isNotEmpty == true
+                                                    ? memory.aiAnalysis!.title
+                                                    : aiDesc,
+                                                userNote: rawContent,
+                                                fallback: rawTitle.isNotEmpty ? rawTitle : 'Memory',
+                                              )
+                                            : MemoryTextUtils.cleanSubjectTitle(
+                                                rawTitle,
+                                                fallback: rawTitle,
+                                              );
+                                        final displayTitle = cleanedTitle;
+                                        final dedupContent = MemoryTextUtils.cleanDescription(
+                                          rawContent,
+                                          title: displayTitle,
+                                        );
+                                        final dedupAiSummary = MemoryTextUtils.cleanDescription(
+                                          aiDesc,
+                                          title: displayTitle,
+                                        );
+                                        final showContent = dedupContent.isNotEmpty;
+                                        final showAiSummary = dedupAiSummary.isNotEmpty &&
+                                            !dedupContent
+                                                .toLowerCase()
+                                                .contains(dedupAiSummary.toLowerCase());
+
+                                        return Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              displayTitle,
+                                              style: AppTheme.titleSm.copyWith(fontSize: 18),
+                                            ),
+                                            if (showContent) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                dedupContent,
+                                                style: AppTheme.bodyMd.copyWith(color: AppTheme.onSurfaceVariant),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ],
+                                            if (memory.hasLocation || memory.hasWeather) ...[
+                                              const SizedBox(height: 8),
+                                              Row(
+                                                children: [
+                                                  const Icon(
+                                                    Icons.location_on_outlined,
+                                                    size: 13,
+                                                    color: AppTheme.outline,
+                                                  ),
+                                                  const SizedBox(width: 4),
+                                                  Flexible(
+                                                    child: Text(
+                                                      [
+                                                        if (memory.locationName != null &&
+                                                            memory.locationName!.trim().isNotEmpty)
+                                                          memory.locationName!.trim(),
+                                                        if (memory.weatherSummary != null &&
+                                                            memory.weatherSummary!.trim().isNotEmpty)
+                                                          memory.weatherSummary!.trim(),
+                                                      ].join(' · '),
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: AppTheme.bodyMd.copyWith(
+                                                        fontSize: 11.5,
+                                                        color: AppTheme.outline,
+                                                      ),
                                                     ),
                                                   ),
+                                                ],
+                                              ),
+                                            ],
+                                            if (showAiSummary) ...[
+                                              const SizedBox(height: 10),
+                                              AppTheme.glassContainer(
+                                                padding: const EdgeInsets.all(10),
+                                                radius: 8,
+                                                child: Row(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    const Icon(Icons.auto_awesome, color: AppTheme.secondary, size: 15),
+                                                    const SizedBox(width: 8),
+                                                    Expanded(
+                                                      child: Text(
+                                                        dedupAiSummary,
+                                                        maxLines: 2,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: AppTheme.bodyMd.copyWith(
+                                                          fontSize: 13.5,
+                                                          color: AppTheme.onSurfaceVariant,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                              ],
-                                            ),
-                                          ),
-                                        ],
-                                        if (memory.tags.isNotEmpty) ...[
+                                              ),
+                                            ],
+                                            if (memory.tags.isNotEmpty) ...[
                                           const SizedBox(height: 12),
                                           Wrap(
                                             spacing: 8,
@@ -1262,6 +1556,8 @@ class MemoryFeedState extends State<MemoryFeed> with TickerProviderStateMixin {
                                           ),
                                         ],
                                       ],
+                                    );
+                                      },
                                     ),
                                   ),
                                 ],

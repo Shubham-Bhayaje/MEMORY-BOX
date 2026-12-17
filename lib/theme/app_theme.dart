@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'dart:ui';
 
-/// Design system for Memory Box — based on Google Stitch M3 palette.
+/// Archival Slate & Teal design system for Memory Box.
+/// Calm stone paper canvas, deep slate ink, one teal signal accent,
+/// editorial serif titles (Newsreader) paired with Inter UI copy.
 class AppTheme {
   AppTheme._();
 
@@ -10,67 +11,73 @@ class AppTheme {
   static const double radiusXs = 4.0;
   static const double radiusSm = 8.0;
   static const double radiusMd = 12.0;
-  static const double radiusLg = 16.0;
-  static const double radiusXl = 24.0;
+  static const double radiusLg = 14.0;
+  static const double radiusXl = 22.0;
   static const double radiusFull = 9999.0;
 
   // ───── SPACING ─────
   static const double unit = 8.0;
   static const double gutter = 16.0;
-  static const double containerPadding = 24.0;
+  static const double containerPadding = 20.0;
   static const double chatSpacing = 12.0;
-  static const double memoryCardGap = 20.0;
+  static const double memoryCardGap = 16.0;
 
-  // ───── COLORS (Material 3 Stitch Palette) ─────
-  static const Color primary = Color(0xFF27227B);
-  static const Color primaryContainer = Color(0xFF3E3B92);
-  static const Color primaryFixed = Color(0xFFE2DFFF);
-  static const Color primaryFixedDim = Color(0xFFC3C0FF);
+  // ───── COLORS (Archival Slate & Teal Palette) ─────
+  // Primary ink (headings, strong text, primary buttons)
+  static const Color primary = Color(0xFF14212B);
+  static const Color primaryContainer = Color(0xFF243644);
+  static const Color primaryFixed = Color(0xFFDCE4EA);
+  static const Color primaryFixedDim = Color(0xFFB7C6D2);
   static const Color onPrimary = Color(0xFFFFFFFF);
-  static const Color onPrimaryContainer = Color(0xFFAFADFF);
-  static const Color onPrimaryFixed = Color(0xFF0F0267);
+  static const Color onPrimaryContainer = Color(0xFFCFDCE5);
+  static const Color onPrimaryFixed = Color(0xFF0D171E);
 
-  static const Color secondary = Color(0xFF6B38D4);
-  static const Color secondaryContainer = Color(0xFF8455EF);
-  static const Color secondaryFixed = Color(0xFFE9DDFF);
-  static const Color secondaryFixedDim = Color(0xFFD0BCFF);
+  // Signal accent (deep archival teal — reserved for active controls & capture)
+  static const Color secondary = Color(0xFF0E6F64);
+  static const Color secondaryContainer = Color(0xFF0E6F64);
+  static const Color secondaryFixed = Color(0xFFD6ECE9);
+  static const Color secondaryFixedDim = Color(0xFF9ACFC8);
   static const Color onSecondary = Color(0xFFFFFFFF);
-  static const Color onSecondaryContainer = Color(0xFFFFFBFF);
+  static const Color onSecondaryContainer = Color(0xFFFFFFFF);
 
-  static const Color tertiary = Color(0xFF003640);
-  static const Color tertiaryContainer = Color(0xFF004E5C);
-  static const Color tertiaryFixed = Color(0xFFACEDFF);
-  static const Color tertiaryFixedDim = Color(0xFF4CD7F6);
+  // Quiet supporting slate-teal
+  static const Color tertiary = Color(0xFF1B4D5C);
+  static const Color tertiaryContainer = Color(0xFF1B4D5C);
+  static const Color tertiaryFixed = Color(0xFFD8E8ED);
+  static const Color tertiaryFixedDim = Color(0xFF9CC1CD);
   static const Color onTertiary = Color(0xFFFFFFFF);
-  static const Color onTertiaryContainer = Color(0xFF30C5E3);
+  static const Color onTertiaryContainer = Color(0xFF1B4D5C);
 
-  static const Color surface = Color(0xFFF7F9FB);
-  static const Color surfaceDim = Color(0xFFD8DADC);
-  static const Color surfaceBright = Color(0xFFF7F9FB);
-  static const Color surfaceContainer = Color(0xFFECEEF0);
-  static const Color surfaceContainerLow = Color(0xFFF2F4F6);
-  static const Color surfaceContainerHigh = Color(0xFFE6E8EA);
-  static const Color surfaceContainerHighest = Color(0xFFE0E3E5);
+  // Paper surfaces
+  static const Color surface = Color(0xFFF4F5F2);
+  static const Color surfaceDim = Color(0xFFE0E3DD);
+  static const Color surfaceBright = Color(0xFFF9FAF8);
+  static const Color surfaceContainer = Color(0xFFE7EAE4);
+  static const Color surfaceContainerLow = Color(0xFFECEEE9);
+  static const Color surfaceContainerHigh = Color(0xFFE0E4DC);
+  static const Color surfaceContainerHighest = Color(0xFFD7DBD3);
   static const Color surfaceContainerLowest = Color(0xFFFFFFFF);
-  static const Color surfaceVariant = Color(0xFFE0E3E5);
-  static const Color surfaceTint = Color(0xFF5654AC);
+  static const Color surfaceVariant = Color(0xFFE0E4DC);
+  static const Color surfaceTint = Color(0xFF0E6F64);
 
-  static const Color onSurface = Color(0xFF191C1E);
-  static const Color onSurfaceVariant = Color(0xFF474551);
-  static const Color onBackground = Color(0xFF191C1E);
-  static const Color inverseSurface = Color(0xFF2D3133);
-  static const Color inverseOnSurface = Color(0xFFEFF1F3);
-  static const Color inversePrimary = Color(0xFFC3C0FF);
+  // Inks & hairlines
+  static const Color onSurface = Color(0xFF14212B);
+  static const Color onSurfaceVariant = Color(0xFF525E67);
+  static const Color onBackground = Color(0xFF14212B);
+  static const Color inverseSurface = Color(0xFF14212B);
+  static const Color inverseOnSurface = Color(0xFFF4F5F2);
+  static const Color inversePrimary = Color(0xFF9ACFC8);
 
-  static const Color outline = Color(0xFF777683);
-  static const Color outlineVariant = Color(0xFFC8C5D3);
+  static const Color outline = Color(0xFF66727B);
+  static const Color outlineVariant = Color(0xFFD4D8D2);
 
-  static const Color error = Color(0xFFBA1A1A);
-  static const Color errorContainer = Color(0xFFFFDAD6);
+  // Semantic feedback
+  static const Color error = Color(0xFFB42318);
+  static const Color errorContainer = Color(0xFFFEE4E2);
   static const Color onError = Color(0xFFFFFFFF);
-  static const Color onErrorContainer = Color(0xFF93000A);
+  static const Color onErrorContainer = Color(0xFF7A271A);
 
-  // Legacy aliases for backward compat during migration
+  // Legacy aliases
   static const Color background = surface;
   static const Color textPrimary = onSurface;
   static const Color textSecondary = onSurfaceVariant;
@@ -78,107 +85,109 @@ class AppTheme {
   static const Color border = outlineVariant;
   static const Color borderLight = surfaceVariant;
   static const Color surfaceAlt = surfaceContainerLow;
-  static const Color success = Color(0xFF10B981);
-  static const Color warning = Color(0xFFF97316);
-  static const Color accent = Color(0xFFF59E0B);
+  static const Color success = Color(0xFF0E6F64);
+  static const Color warning = Color(0xFFB45309);
+  static const Color accent = Color(0xFFB45309);
   static const Color primaryLight = primaryFixedDim;
   static const Color primaryDark = primaryContainer;
   static const Color secondaryLight = secondaryFixedDim;
 
-  // ───── MEMORY TYPE COLORS ─────
-  static const Color typeText = primary;
-  static const Color typeVoice = secondary;
-  static const Color typePhoto = primaryContainer;
-  static const Color typeScreenshot = secondaryContainer;
+  // ───── DISTINCT MEMORY TYPE ACCENTS ─────
+  static const Color typeText = Color(0xFF14212B); // Deep slate ink
+  static const Color typeVoice = Color(0xFFB45309); // Warm amber
+  static const Color typePhoto = Color(0xFF0E6F64); // Archival teal
+  static const Color typeScreenshot = Color(0xFF3B5BDB); // Cobalt ink
 
-  // ───── GRADIENTS ─────
+  // ───── GRADIENTS (Restrained flat/tonal fills) ─────
   static const LinearGradient primaryGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [primary, secondary],
+    colors: [Color(0xFF0E6F64), Color(0xFF0B5C53)],
   );
 
   static const LinearGradient fabGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [primary, secondary],
+    colors: [Color(0xFF0E6F64), Color(0xFF0B5C53)],
   );
 
   static const LinearGradient headerGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [primary, Color(0xFF7C3AED)],
+    colors: [Color(0xFF14212B), Color(0xFF1D313D)],
   );
 
-  // Legacy
   static const LinearGradient cardShimmer = LinearGradient(
-    colors: [Color(0xFFEEF2FF), Color(0xFFF0FDFA)],
+    colors: [Color(0xFFECEEE9), Color(0xFFF4F5F2)],
   );
 
-  // ───── SHADOWS ─────
+  // ───── SHADOWS (Minimal — structure comes from hairlines) ─────
   static List<BoxShadow> get softShadow => [
         BoxShadow(
-          color: onSurface.withValues(alpha: 0.05),
-          blurRadius: 10,
-          offset: const Offset(0, 4),
+          color: const Color(0xFF14212B).withValues(alpha: 0.06),
+          blurRadius: 8,
+          offset: const Offset(0, 2),
         ),
       ];
 
   static List<BoxShadow> get mediumShadow => [
         BoxShadow(
-          color: onSurface.withValues(alpha: 0.09),
-          blurRadius: 16,
-          offset: const Offset(0, 6),
+          color: const Color(0xFF14212B).withValues(alpha: 0.08),
+          blurRadius: 12,
+          offset: const Offset(0, 4),
         ),
       ];
 
   static List<BoxShadow> coloredShadow(Color color) => [
         BoxShadow(
-          color: color.withValues(alpha: 0.25),
-          blurRadius: 16,
-          offset: const Offset(0, 6),
+          color: color.withValues(alpha: 0.18),
+          blurRadius: 12,
+          offset: const Offset(0, 4),
         ),
       ];
 
   static List<BoxShadow> get cardShadow => [
         BoxShadow(
-          color: const Color(0xFF5654AC).withValues(alpha: 0.1),
-          blurRadius: 20,
-          offset: const Offset(0, 4),
+          color: const Color(0xFF14212B).withValues(alpha: 0.03),
+          blurRadius: 8,
+          offset: const Offset(0, 2),
         ),
       ];
 
   static List<BoxShadow> get navShadow => [
         BoxShadow(
-          color: const Color(0xFF5654AC).withValues(alpha: 0.1),
-          blurRadius: 20,
-          offset: const Offset(0, -4),
+          color: const Color(0xFF14212B).withValues(alpha: 0.04),
+          blurRadius: 10,
+          offset: const Offset(0, -2),
         ),
       ];
 
   static List<BoxShadow> get fabShadow => [
         BoxShadow(
-          color: primary.withValues(alpha: 0.3),
-          blurRadius: 30,
-          offset: const Offset(0, 8),
+          color: const Color(0xFF0E6F64).withValues(alpha: 0.24),
+          blurRadius: 16,
+          offset: const Offset(0, 4),
         ),
       ];
 
-  // ───── GLASS EFFECT HELPERS ─────
+  // ───── ARCHIVAL CARD HELPERS (flat paper + crisp hairline border) ─────
   static BoxDecoration glassDecoration({
-    double opacity = 0.7,
-    double borderOpacity = 0.05,
-    double radius = 16.0,
+    double opacity = 1.0,
+    double borderOpacity = 1.0,
+    double radius = 12.0,
   }) {
     return BoxDecoration(
-      color: Colors.white.withValues(alpha: opacity),
+      color: surfaceContainerLowest,
       borderRadius: BorderRadius.circular(radius),
-      border: Border.all(color: Colors.black.withValues(alpha: borderOpacity)),
+      border: Border.all(
+        color: outlineVariant.withValues(alpha: borderOpacity < 0.2 ? 0.9 : borderOpacity),
+        width: 1.0,
+      ),
       boxShadow: [
         BoxShadow(
-          color: Colors.black.withValues(alpha: 0.03),
-          blurRadius: 20,
-          offset: const Offset(0, 4),
+          color: const Color(0xFF14212B).withValues(alpha: 0.025),
+          blurRadius: 6,
+          offset: const Offset(0, 1),
         ),
       ],
     );
@@ -186,21 +195,19 @@ class AppTheme {
 
   static Widget glassContainer({
     required Widget child,
-    double opacity = 0.7,
-    double blur = 20.0,
-    double radius = 16.0,
-    EdgeInsetsGeometry padding = const EdgeInsets.all(24),
+    double opacity = 1.0,
+    double blur = 0.0,
+    double radius = 10.0,
+    EdgeInsetsGeometry padding = const EdgeInsets.all(16),
   }) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: Container(
-          padding: padding,
-          decoration: glassDecoration(opacity: opacity, radius: radius),
-          child: child,
-        ),
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: surfaceContainerLow,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: outlineVariant.withValues(alpha: 0.85)),
       ),
+      child: child,
     );
   }
 
@@ -231,14 +238,14 @@ class AppTheme {
       case 'screenshot':
         return Icons.screenshot_rounded;
       default:
-        return Icons.memory_rounded;
+        return Icons.bookmark_outline_rounded;
     }
   }
 
   static String getMemoryTypeLabel(String type) {
     switch (type.toLowerCase()) {
       case 'text':
-        return 'Text';
+        return 'Note';
       case 'voice':
         return 'Voice';
       case 'photo':
@@ -250,70 +257,79 @@ class AppTheme {
     }
   }
 
-  // ───── TYPOGRAPHY HELPERS ─────
-  static TextStyle get displayLg => GoogleFonts.hankenGrotesk(
-        fontSize: 48,
-        fontWeight: FontWeight.w700,
-        height: 56 / 48,
-        letterSpacing: -0.96,
-        color: onSurface,
-      );
+  // ───── TYPOGRAPHY (Newsreader with lining tabular numerals) ─────
+  static const List<FontFeature> _liningNumerals = [
+    FontFeature.liningFigures(),
+    FontFeature.tabularFigures(),
+  ];
 
-  static TextStyle get headlineMd => GoogleFonts.hankenGrotesk(
-        fontSize: 32,
+  static TextStyle get displayLg => GoogleFonts.newsreader(
+        fontSize: 42,
         fontWeight: FontWeight.w600,
-        height: 40 / 32,
-        letterSpacing: -0.32,
+        height: 48 / 42,
+        letterSpacing: -0.6,
         color: onSurface,
-      );
+      ).copyWith(fontFeatures: _liningNumerals);
 
-  static TextStyle get headlineMdMobile => GoogleFonts.hankenGrotesk(
-        fontSize: 24,
+  static TextStyle get headlineMd => GoogleFonts.newsreader(
+        fontSize: 28,
         fontWeight: FontWeight.w600,
-        height: 32 / 24,
+        height: 34 / 28,
+        letterSpacing: -0.3,
         color: onSurface,
-      );
+      ).copyWith(fontFeatures: _liningNumerals);
 
-  static TextStyle get titleSm => GoogleFonts.hankenGrotesk(
+  static TextStyle get headlineMdMobile => GoogleFonts.newsreader(
+        fontSize: 26,
+        fontWeight: FontWeight.w600,
+        height: 32 / 26,
+        letterSpacing: -0.25,
+        color: onSurface,
+      ).copyWith(fontFeatures: _liningNumerals);
+
+  static TextStyle get titleSm => GoogleFonts.newsreader(
         fontSize: 20,
         fontWeight: FontWeight.w600,
-        height: 28 / 20,
+        height: 26 / 20,
+        letterSpacing: -0.15,
         color: onSurface,
-      );
+      ).copyWith(fontFeatures: _liningNumerals);
 
-  static TextStyle get bodyLg => GoogleFonts.inter(
-        fontSize: 18,
+  static TextStyle get bodyLg => GoogleFonts.newsreader(
+        fontSize: 17,
         fontWeight: FontWeight.w400,
-        height: 28 / 18,
+        height: 26 / 17,
         color: onSurface,
-      );
+      ).copyWith(fontFeatures: _liningNumerals);
 
-  static TextStyle get bodyMd => GoogleFonts.inter(
-        fontSize: 16,
-        fontWeight: FontWeight.w400,
-        height: 24 / 16,
-        color: onSurface,
-      );
-
-  static TextStyle get chatBubble => GoogleFonts.inter(
+  static TextStyle get bodyMd => GoogleFonts.newsreader(
         fontSize: 15,
         fontWeight: FontWeight.w400,
         height: 22 / 15,
-      );
+        color: onSurface,
+      ).copyWith(fontFeatures: _liningNumerals);
 
-  static TextStyle get labelCaps => GoogleFonts.jetBrainsMono(
+  static TextStyle get chatBubble => GoogleFonts.newsreader(
+        fontSize: 15,
+        fontWeight: FontWeight.w400,
+        height: 22 / 15,
+      ).copyWith(fontFeatures: _liningNumerals);
+
+  static TextStyle get labelCaps => GoogleFonts.newsreader(
         fontSize: 12,
         fontWeight: FontWeight.w500,
         height: 16 / 12,
-        letterSpacing: 0.6,
-        color: outline,
-      );
+        letterSpacing: 0.0,
+        color: onSurfaceVariant,
+      ).copyWith(fontFeatures: _liningNumerals);
 
   // ───── THEME DATA ─────
   static ThemeData get theme {
+    final baseTextTheme = GoogleFonts.newsreaderTextTheme();
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.light,
+      fontFamily: GoogleFonts.newsreader().fontFamily,
       scaffoldBackgroundColor: surface,
       colorScheme: const ColorScheme.light(
         primary: primary,
@@ -340,9 +356,9 @@ class AppTheme {
         inverseSurface: inverseSurface,
         onInverseSurface: inverseOnSurface,
         inversePrimary: inversePrimary,
-        surfaceTint: surfaceTint,
+        surfaceTint: Colors.transparent,
       ),
-      textTheme: TextTheme(
+      textTheme: baseTextTheme.copyWith(
         displayLarge: displayLg,
         headlineMedium: headlineMd,
         titleSmall: titleSm,
@@ -353,10 +369,11 @@ class AppTheme {
       appBarTheme: AppBarTheme(
         elevation: 0,
         scrolledUnderElevation: 0,
-        backgroundColor: Colors.transparent,
-        foregroundColor: onSurface,
-        titleTextStyle: GoogleFonts.hankenGrotesk(
-          fontSize: 20,
+        backgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
+        foregroundColor: primary,
+        titleTextStyle: GoogleFonts.newsreader(
+          fontSize: 21,
           fontWeight: FontWeight.w600,
           color: primary,
           letterSpacing: -0.2,
@@ -367,15 +384,15 @@ class AppTheme {
         color: surfaceContainerLowest,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radiusMd),
-          side: BorderSide.none,
+          side: const BorderSide(color: outlineVariant),
         ),
         margin: EdgeInsets.zero,
       ),
       floatingActionButtonTheme: FloatingActionButtonThemeData(
-        elevation: 8,
-        highlightElevation: 12,
-        backgroundColor: primary,
-        foregroundColor: onPrimary,
+        elevation: 2,
+        highlightElevation: 4,
+        backgroundColor: secondary,
+        foregroundColor: onSecondary,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radiusFull),
         ),
@@ -383,41 +400,40 @@ class AppTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: surfaceContainerLowest,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-        hintStyle: GoogleFonts.inter(
-          fontSize: 16,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        hintStyle: GoogleFonts.newsreader(
+          fontSize: 15,
           fontWeight: FontWeight.w400,
-          color: outlineVariant,
+          color: outline,
         ),
-        border: UnderlineInputBorder(
-          borderSide: BorderSide(color: outlineVariant.withValues(alpha: 0.3), width: 2),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(radiusSm)),
+        border: OutlineInputBorder(
+          borderSide: const BorderSide(color: outlineVariant),
+          borderRadius: BorderRadius.circular(radiusSm),
         ),
-        enabledBorder: UnderlineInputBorder(
-          borderSide: BorderSide(color: outlineVariant.withValues(alpha: 0.3), width: 2),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(radiusSm)),
+        enabledBorder: OutlineInputBorder(
+          borderSide: const BorderSide(color: outlineVariant),
+          borderRadius: BorderRadius.circular(radiusSm),
         ),
-        focusedBorder: const UnderlineInputBorder(
-          borderSide: BorderSide(color: secondary, width: 2),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(radiusSm)),
+        focusedBorder: OutlineInputBorder(
+          borderSide: const BorderSide(color: secondary, width: 1.5),
+          borderRadius: BorderRadius.circular(radiusSm),
         ),
-        errorBorder: const UnderlineInputBorder(
-          borderSide: BorderSide(color: error, width: 2),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(radiusSm)),
+        errorBorder: OutlineInputBorder(
+          borderSide: const BorderSide(color: error, width: 1.5),
+          borderRadius: BorderRadius.circular(radiusSm),
         ),
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
-          backgroundColor: primary,
-          foregroundColor: onPrimary,
-          elevation: 2,
-          shadowColor: primary.withValues(alpha: 0.2),
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+          backgroundColor: secondary,
+          foregroundColor: onSecondary,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(radiusMd),
+            borderRadius: BorderRadius.circular(radiusSm),
           ),
-          textStyle: GoogleFonts.hankenGrotesk(
-            fontSize: 16,
+          textStyle: GoogleFonts.newsreader(
+            fontSize: 15,
             fontWeight: FontWeight.w600,
           ),
         ),
@@ -426,55 +442,68 @@ class AppTheme {
         style: OutlinedButton.styleFrom(
           foregroundColor: primary,
           side: const BorderSide(color: outlineVariant),
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(radiusMd),
+            borderRadius: BorderRadius.circular(radiusSm),
           ),
-          textStyle: GoogleFonts.hankenGrotesk(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
+          textStyle: GoogleFonts.newsreader(
+            fontSize: 15,
+            fontWeight: FontWeight.w500,
           ),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: primary,
-          textStyle: GoogleFonts.inter(
+          foregroundColor: secondary,
+          textStyle: GoogleFonts.newsreader(
             fontSize: 14,
-            fontWeight: FontWeight.w500,
+            fontWeight: FontWeight.w600,
           ),
         ),
       ),
       navigationBarTheme: NavigationBarThemeData(
-        height: 72,
+        height: 68,
         elevation: 0,
-        backgroundColor: surface,
-        indicatorColor: secondaryContainer,
+        backgroundColor: surfaceContainerLowest,
+        indicatorColor: secondaryFixed,
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return labelCaps.copyWith(color: onSecondaryContainer);
+            return GoogleFonts.newsreader(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: secondary,
+            );
           }
-          return labelCaps.copyWith(color: onSurfaceVariant);
+          return GoogleFonts.newsreader(
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            color: onSurfaceVariant,
+          );
         }),
         iconTheme: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return const IconThemeData(color: onSecondaryContainer, size: 24);
+            return const IconThemeData(color: secondary, size: 22);
           }
-          return const IconThemeData(color: onSurfaceVariant, size: 24);
+          return const IconThemeData(color: onSurfaceVariant, size: 22);
         }),
       ),
       chipTheme: ChipThemeData(
-        backgroundColor: tertiaryContainer.withValues(alpha: 0.1),
-        labelStyle: labelCaps.copyWith(color: tertiaryContainer),
-        side: BorderSide.none,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radiusFull),
+        backgroundColor: surfaceContainerLow,
+        selectedColor: secondaryFixed,
+        labelStyle: GoogleFonts.newsreader(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+          color: onSurface,
         ),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        side: const BorderSide(color: outlineVariant),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(radiusSm),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: inverseSurface,
-        contentTextStyle: GoogleFonts.inter(
+        contentTextStyle: GoogleFonts.newsreader(
           color: inverseOnSurface,
           fontSize: 14,
           fontWeight: FontWeight.w500,
@@ -489,42 +518,45 @@ class AppTheme {
         modalBackgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
         ),
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: surfaceContainerLowest,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: outlineVariant),
         ),
       ),
-      dividerTheme: DividerThemeData(
-        color: outlineVariant.withValues(alpha: 0.5),
+      dividerTheme: const DividerThemeData(
+        color: outlineVariant,
         thickness: 1,
         space: 1,
       ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) return onPrimary;
-          return outline;
+          return surfaceContainerLowest;
         }),
         trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return primary;
-          return surfaceVariant;
+          if (states.contains(WidgetState.selected)) return secondary;
+          return surfaceContainerHighest;
         }),
         trackOutlineColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) return Colors.transparent;
-          return outlineVariant.withValues(alpha: 0.3);
+          return outline;
         }),
       ),
       popupMenuTheme: PopupMenuThemeData(
         color: surfaceContainerLowest,
         surfaceTintColor: Colors.transparent,
+        elevation: 3,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radiusMd),
+          side: const BorderSide(color: outlineVariant),
         ),
-        textStyle: GoogleFonts.inter(
+        textStyle: GoogleFonts.newsreader(
           fontSize: 14,
           fontWeight: FontWeight.w500,
           color: onSurface,

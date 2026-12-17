@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/memory.dart';
+import '../utils/memory_resurfacer.dart';
 import '../utils/secure_storage.dart';
 
 class DBHelper {
@@ -32,7 +33,7 @@ class DBHelper {
 
     return await openDatabase(
       path,
-      version: 7,
+      version: 11,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onOpen: (db) async {
@@ -72,7 +73,13 @@ class DBHelper {
         ai_analysis TEXT,
         tags TEXT,
         created_at TEXT NOT NULL,
-        is_pinned INTEGER DEFAULT 0
+        is_pinned INTEGER DEFAULT 0,
+        dont_resurface INTEGER DEFAULT 0,
+        latitude REAL,
+        longitude REAL,
+        location_name TEXT,
+        weather_summary TEXT,
+        reminder_at TEXT
       )
     ''');
 
@@ -101,6 +108,27 @@ class DBHelper {
       )
     ''');
 
+    // Create memory_vectors table for semantic RAG embeddings
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS memory_vectors (
+        memory_id TEXT PRIMARY KEY,
+        embedding_json TEXT NOT NULL,
+        model TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+
+    // Create smart_collections table for accepted/renamed/dismissed clusters
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS smart_collections (
+        cluster_key TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+
     // Insert default settings
     await db.insert('settings', {
       'id': 1,
@@ -118,7 +146,7 @@ class DBHelper {
         'provider': 'local',
         'api_key': '',
         'api_endpoint': 'http://localhost:11434',
-        'model_name': 'gemma3:4b',
+        'model_name': 'qwen2.5:14b',
       },
       {
         'provider': 'github',
@@ -130,19 +158,43 @@ class DBHelper {
         'provider': 'openai',
         'api_key': '',
         'api_endpoint': 'https://api.openai.com/v1',
-        'model_name': 'gpt-4o-mini',
+        'model_name': 'gpt-4.1-mini',
       },
       {
         'provider': 'gemini',
         'api_key': '',
         'api_endpoint': 'https://generativelanguage.googleapis.com',
-        'model_name': 'gemini-1.5-flash',
+        'model_name': 'gemini-3.5-flash-lite',
+      },
+      {
+        'provider': 'groq',
+        'api_key': '',
+        'api_endpoint': 'https://api.groq.com/openai/v1',
+        'model_name': 'openai/gpt-oss-120b',
+      },
+      {
+        'provider': 'openrouter',
+        'api_key': '',
+        'api_endpoint': 'https://openrouter.ai/api/v1',
+        'model_name': 'openrouter/free',
+      },
+      {
+        'provider': 'grok',
+        'api_key': '',
+        'api_endpoint': 'https://api.x.ai/v1',
+        'model_name': 'grok-3',
+      },
+      {
+        'provider': 'deepseek',
+        'api_key': '',
+        'api_endpoint': 'https://api.deepseek.com/v1',
+        'model_name': 'deepseek-chat',
       },
       {
         'provider': 'claude',
         'api_key': '',
         'api_endpoint': 'https://api.anthropic.com/v1',
-        'model_name': 'claude-3-5-sonnet-20241022',
+        'model_name': 'claude-sonnet-4-20250514',
       },
       {
         'provider': 'huggingface',
@@ -269,6 +321,88 @@ class DBHelper {
         );
       } catch (_) {}
     }
+    if (oldVersion < 8) {
+      final newProviders = [
+        {
+          'provider': 'groq',
+          'api_key': '',
+          'api_endpoint': 'https://api.groq.com/openai/v1',
+          'model_name': 'openai/gpt-oss-120b',
+        },
+        {
+          'provider': 'openrouter',
+          'api_key': '',
+          'api_endpoint': 'https://openrouter.ai/api/v1',
+          'model_name': 'openrouter/free',
+        },
+        {
+          'provider': 'grok',
+          'api_key': '',
+          'api_endpoint': 'https://api.x.ai/v1',
+          'model_name': 'grok-3',
+        },
+        {
+          'provider': 'deepseek',
+          'api_key': '',
+          'api_endpoint': 'https://api.deepseek.com/v1',
+          'model_name': 'deepseek-chat',
+        },
+        {
+          'provider': 'huggingface',
+          'api_key': '',
+          'api_endpoint': 'https://router.huggingface.co/v1',
+          'model_name': 'meta-llama/Llama-3.3-70B-Instruct',
+        },
+      ];
+      for (final p in newProviders) {
+        await db.insert(
+          'provider_configs',
+          p,
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+    }
+    if (oldVersion < 9) {
+      try {
+        await db.execute(
+          'ALTER TABLE memories ADD COLUMN dont_resurface INTEGER DEFAULT 0',
+        );
+      } catch (_) {}
+    }
+    if (oldVersion < 10) {
+      for (final statement in [
+        'ALTER TABLE memories ADD COLUMN latitude REAL',
+        'ALTER TABLE memories ADD COLUMN longitude REAL',
+        'ALTER TABLE memories ADD COLUMN location_name TEXT',
+        'ALTER TABLE memories ADD COLUMN weather_summary TEXT',
+        'ALTER TABLE memories ADD COLUMN reminder_at TEXT',
+      ]) {
+        try {
+          await db.execute(statement);
+        } catch (_) {}
+      }
+    }
+    if (oldVersion < 11) {
+      try {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS memory_vectors (
+            memory_id TEXT PRIMARY KEY,
+            embedding_json TEXT NOT NULL,
+            model TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS smart_collections (
+            cluster_key TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )
+        ''');
+      } catch (_) {}
+    }
   }
 
   Future<void> _migrateApiKeysToSecureStorage(Database db) async {
@@ -316,12 +450,25 @@ class DBHelper {
 
     if (search != null && search.isNotEmpty && type != null && type != 'all') {
       whereClause =
-          '(title LIKE ? OR content LIKE ? OR tags LIKE ? OR ai_analysis LIKE ?) AND type = ?';
-      whereArgs = ['%$search%', '%$search%', '%$search%', '%$search%', type];
+          '(title LIKE ? OR content LIKE ? OR tags LIKE ? OR ai_analysis LIKE ? OR location_name LIKE ?) AND type = ?';
+      whereArgs = [
+        '%$search%',
+        '%$search%',
+        '%$search%',
+        '%$search%',
+        '%$search%',
+        type,
+      ];
     } else if (search != null && search.isNotEmpty) {
       whereClause =
-          'title LIKE ? OR content LIKE ? OR tags LIKE ? OR ai_analysis LIKE ?';
-      whereArgs = ['%$search%', '%$search%', '%$search%', '%$search%'];
+          'title LIKE ? OR content LIKE ? OR tags LIKE ? OR ai_analysis LIKE ? OR location_name LIKE ?';
+      whereArgs = [
+        '%$search%',
+        '%$search%',
+        '%$search%',
+        '%$search%',
+        '%$search%',
+      ];
     } else if (type != null && type != 'all') {
       whereClause = 'type = ?';
       whereArgs = [type];
@@ -349,47 +496,154 @@ class DBHelper {
     );
   }
 
-  /// Retrieves memories for the "On This Day" feature.
-  /// Looks for memories created on the same day in past years,
-  /// or milestone memories from past days/weeks to resurface.
-  Future<List<Memory>> getOnThisDayMemories() async {
+  Future<int> toggleDontResurface(String id, bool dontResurface) async {
     final db = await database;
-    final now = DateTime.now();
-    final monthDay =
-        '${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-    final currentYear = now.year.toString();
+    return await db.update(
+      'memories',
+      {'dont_resurface': dontResurface ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
 
-    // 1. Anniversary memories (same month & day in previous years)
-    final List<Map<String, dynamic>> anniversaryMaps = await db.rawQuery('''
-      SELECT * FROM memories
-      WHERE strftime('%m-%d', created_at) = ?
-        AND strftime('%Y', created_at) != ?
-      ORDER BY created_at DESC
-    ''', [monthDay, currentYear]);
+  Future<int> updateReminder(String id, DateTime? reminderAt) async {
+    final db = await database;
+    return await db.update(
+      'memories',
+      {'reminder_at': reminderAt?.toIso8601String()},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
 
-    if (anniversaryMaps.isNotEmpty) {
-      return anniversaryMaps.map((m) => Memory.fromMap(m)).toList();
-    }
+  Future<Memory?> getMemoryById(String id) async {
+    final db = await database;
+    final rows = await db.query(
+      'memories',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return Memory.fromMap(rows.first);
+  }
 
-    // 2. Resurface milestone memories older than 2 days (up to 3 items)
-    final List<Map<String, dynamic>> milestoneMaps = await db.rawQuery('''
-      SELECT * FROM memories
-      WHERE date(created_at) <= date('now', '-2 days')
-      ORDER BY created_at DESC
-      LIMIT 3
-    ''');
+  /// Retrieves Google Photos-style curated highlights for "On This Day" / "From your past".
+  /// Excludes any memory marked as `dont_resurface`.
+  Future<List<ResurfacedMemory>> getResurfacedHighlights({
+    DateTime? now,
+    int limit = 3,
+  }) async {
+    final memories = await getMemories();
+    return MemoryResurfacer.select(memories, now: now, limit: limit);
+  }
 
-    return milestoneMaps.map((m) => Memory.fromMap(m)).toList();
+  /// Retrieves memories for the "On This Day" / "From your past" feature.
+  /// Excludes any memory marked as `dont_resurface`.
+  Future<List<Memory>> getOnThisDayMemories() async {
+    final highlights = await getResurfacedHighlights();
+    return highlights.map((h) => h.memory).toList();
   }
 
   Future<int> deleteMemory(String id) async {
     final db = await database;
+    await db.delete('memory_vectors', where: 'memory_id = ?', whereArgs: [id]);
     return await db.delete('memories', where: 'id = ?', whereArgs: [id]);
   }
 
   Future<int> purgeAllMemories() async {
     final db = await database;
+    await db.delete('memory_vectors');
+    await db.delete('smart_collections');
+    await _ensureRecallChatTable(db);
+    await db.delete('recall_chat_state');
     return await db.delete('memories');
+  }
+
+  // --- VECTOR EMBEDDING OPERATIONS (RAG) ---
+
+  Future<void> upsertMemoryVector({
+    required String memoryId,
+    required List<double> embedding,
+    required String model,
+    required String contentHash,
+  }) async {
+    final db = await database;
+    await db.insert(
+      'memory_vectors',
+      {
+        'memory_id': memoryId,
+        'embedding_json': json.encode(embedding),
+        'model': model,
+        'content_hash': contentHash,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<Map<String, ({List<double> vector, String model, String hash})>>
+      getMemoryVectors({String? model}) async {
+    final db = await database;
+    final rows = await db.query(
+      'memory_vectors',
+      where: model != null ? 'model = ?' : null,
+      whereArgs: model != null ? [model] : null,
+    );
+    final result =
+        <String, ({List<double> vector, String model, String hash})>{};
+    for (final row in rows) {
+      final id = row['memory_id'] as String?;
+      final raw = row['embedding_json'] as String?;
+      if (id == null || raw == null) continue;
+      try {
+        final decoded = (json.decode(raw) as List)
+            .map((e) => (e as num).toDouble())
+            .toList();
+        result[id] = (
+          vector: decoded,
+          model: (row['model'] ?? '').toString(),
+          hash: (row['content_hash'] ?? '').toString(),
+        );
+      } catch (_) {}
+    }
+    return result;
+  }
+
+  // --- SMART COLLECTION OVERRIDES ---
+
+  Future<void> upsertCollectionOverride({
+    required String clusterKey,
+    required String title,
+    required String status,
+  }) async {
+    final db = await database;
+    await db.insert(
+      'smart_collections',
+      {
+        'cluster_key': clusterKey,
+        'title': title,
+        'status': status,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<Map<String, ({String title, String status})>>
+      getCollectionOverrides() async {
+    final db = await database;
+    final rows = await db.query('smart_collections');
+    final map = <String, ({String title, String status})>{};
+    for (final row in rows) {
+      final key = row['cluster_key'] as String?;
+      if (key == null || key.isEmpty) continue;
+      map[key] = (
+        title: (row['title'] ?? '').toString(),
+        status: (row['status'] ?? 'accepted').toString(),
+      );
+    }
+    return map;
   }
 
   Future<String> exportAllDataAsJson() async {
@@ -438,8 +692,141 @@ class DBHelper {
     return buffer.toString();
   }
 
+  static String _yamlQuote(String value) {
+    final escaped = value
+        .replaceAll('\\', '\\\\')
+        .replaceAll('"', '\\"')
+        .replaceAll('\r', '')
+        .replaceAll('\n', '\\n');
+    return '"$escaped"';
+  }
+
+  /// Generates a filesystem-safe, deterministic filename for a memory's Markdown export.
+  static String buildMemoryExportFileName(Memory memory) {
+    final datePart =
+        '${memory.createdAt.year.toString().padLeft(4, '0')}-${memory.createdAt.month.toString().padLeft(2, '0')}-${memory.createdAt.day.toString().padLeft(2, '0')}';
+    final rawSlug = memory.title
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    final slug = rawSlug.isEmpty
+        ? memory.type.name
+        : (rawSlug.length > 40 ? rawSlug.substring(0, 40) : rawSlug);
+    final shortId = memory.id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '');
+    final suffix = shortId.length > 8 ? shortId.substring(0, 8) : shortId;
+    return '${datePart}_${slug}_$suffix.md';
+  }
+
+  /// Formats a single memory as an Obsidian-compatible Markdown note with YAML frontmatter.
+  static String formatMemoryAsObsidianMarkdown(
+    Memory memory, {
+    List<String> relativeMediaPaths = const [],
+  }) {
+    final buffer = StringBuffer();
+    buffer.writeln('---');
+    buffer.writeln('id: ${_yamlQuote(memory.id)}');
+    buffer.writeln('title: ${_yamlQuote(memory.title)}');
+    buffer.writeln('type: ${memory.type.name}');
+    buffer.writeln('created_at: ${_yamlQuote(memory.createdAt.toIso8601String())}');
+    buffer.writeln('pinned: ${memory.isPinned}');
+    buffer.writeln('dont_resurface: ${memory.dontResurface}');
+    if (memory.locationName != null && memory.locationName!.trim().isNotEmpty) {
+      buffer.writeln('location: ${_yamlQuote(memory.locationName!.trim())}');
+    }
+    if (memory.weatherSummary != null &&
+        memory.weatherSummary!.trim().isNotEmpty) {
+      buffer.writeln('weather: ${_yamlQuote(memory.weatherSummary!.trim())}');
+    }
+    if (memory.reminderAt != null) {
+      buffer.writeln(
+        'reminder_at: ${_yamlQuote(memory.reminderAt!.toIso8601String())}',
+      );
+    }
+    if (memory.tags.isEmpty) {
+      buffer.writeln('tags: []');
+    } else {
+      buffer.writeln('tags:');
+      for (final tag in memory.tags) {
+        final trimmed = tag.trim();
+        if (trimmed.isNotEmpty) {
+          buffer.writeln('  - ${_yamlQuote(trimmed)}');
+        }
+      }
+    }
+    if (relativeMediaPaths.isEmpty) {
+      buffer.writeln('media: []');
+    } else {
+      buffer.writeln('media:');
+      for (final media in relativeMediaPaths) {
+        buffer.writeln('  - ${_yamlQuote(media)}');
+      }
+    }
+    final urls = memory.aiAnalysis?.extractedUrls ?? const [];
+    if (urls.isNotEmpty) {
+      buffer.writeln('urls:');
+      for (final url in urls) {
+        buffer.writeln('  - ${_yamlQuote(url)}');
+      }
+    }
+    buffer.writeln('---');
+    buffer.writeln();
+    buffer.writeln('# ${memory.title}');
+    buffer.writeln();
+
+    for (final media in relativeMediaPaths) {
+      final linkTarget = '../$media';
+      final lower = media.toLowerCase();
+      final isImage = lower.endsWith('.png') ||
+          lower.endsWith('.jpg') ||
+          lower.endsWith('.jpeg') ||
+          lower.endsWith('.webp') ||
+          lower.endsWith('.gif');
+      final label = basename(media);
+      if (isImage) {
+        buffer.writeln('![$label]($linkTarget)');
+      } else {
+        buffer.writeln('[$label]($linkTarget)');
+      }
+    }
+    if (relativeMediaPaths.isNotEmpty) {
+      buffer.writeln();
+    }
+
+    if (memory.content.trim().isNotEmpty) {
+      buffer.writeln(memory.content.trim());
+      buffer.writeln();
+    }
+
+    if (memory.aiAnalysis != null) {
+      final analysis = memory.aiAnalysis!;
+      buffer.writeln('## AI Analysis');
+      buffer.writeln();
+      if (analysis.description.trim().isNotEmpty) {
+        buffer.writeln(analysis.description.trim());
+        buffer.writeln();
+      }
+      if (analysis.extractedText.trim().isNotEmpty) {
+        buffer.writeln('### Extracted Text');
+        buffer.writeln();
+        buffer.writeln(analysis.extractedText.trim());
+        buffer.writeln();
+      }
+      if (analysis.extractedUrls.isNotEmpty) {
+        buffer.writeln('### Extracted URLs');
+        buffer.writeln();
+        for (final url in analysis.extractedUrls) {
+          buffer.writeln('- $url');
+        }
+        buffer.writeln();
+      }
+    }
+
+    return buffer.toString();
+  }
+
   /// Exports the entire vault as a structured ZIP file containing:
-  /// - `memories.md`: Markdown export of all memories
+  /// - `memories/*.md`: Per-memory Obsidian-compatible Markdown notes with YAML frontmatter
+  /// - `memories.md`: Combined Markdown export of all memories
   /// - `memories.json`: Complete JSON database dump
   /// - `media/`: Directory with all attached photos, screenshots, and audio files
   Future<File> exportVaultAsZip({Directory? targetDirectory}) async {
@@ -449,7 +836,7 @@ class DBHelper {
 
     final archive = Archive();
 
-    // 1. Add markdown file
+    // 1. Add combined markdown file
     final mdBytes = utf8.encode(markdownContent);
     archive.addFile(ArchiveFile('memories.md', mdBytes.length, mdBytes));
 
@@ -457,24 +844,46 @@ class DBHelper {
     final jsonBytes = utf8.encode(jsonContent);
     archive.addFile(ArchiveFile('memories.json', jsonBytes.length, jsonBytes));
 
-    // 3. Add all attached media files
+    // 3. Add media files and per-memory Obsidian Markdown notes with YAML frontmatter
     final addedFileNames = <String>{};
+    final addedNoteNames = <String>{};
     for (final memory in memories) {
+      final relativeMediaPaths = <String>[];
       for (final path in memory.mediaPaths) {
         final file = File(path);
         if (file.existsSync()) {
           final fileName = basename(path);
+          final archiveMediaPath = 'media/$fileName';
+          relativeMediaPaths.add(archiveMediaPath);
           if (!addedFileNames.contains(fileName)) {
             addedFileNames.add(fileName);
             try {
               final fileBytes = await file.readAsBytes();
               archive.addFile(
-                ArchiveFile('media/$fileName', fileBytes.length, fileBytes),
+                ArchiveFile(archiveMediaPath, fileBytes.length, fileBytes),
               );
             } catch (_) {}
           }
         }
       }
+
+      var noteFileName = buildMemoryExportFileName(memory);
+      var collisionIndex = 1;
+      while (addedNoteNames.contains(noteFileName)) {
+        final base = noteFileName.substring(0, noteFileName.length - 3);
+        noteFileName = '${base}_$collisionIndex.md';
+        collisionIndex++;
+      }
+      addedNoteNames.add(noteFileName);
+
+      final noteContent = formatMemoryAsObsidianMarkdown(
+        memory,
+        relativeMediaPaths: relativeMediaPaths,
+      );
+      final noteBytes = utf8.encode(noteContent);
+      archive.addFile(
+        ArchiveFile('memories/$noteFileName', noteBytes.length, noteBytes),
+      );
     }
 
     final zipEncoder = ZipEncoder();
@@ -661,5 +1070,123 @@ class DBHelper {
       };
     }
     return null;
+  }
+
+  // --- SHARED RECALL CHAT STATE (bubble Quick Recall == in-app Recall) ---
+
+  static const int _maxRecallMessages = 60;
+
+  Future<void> _ensureRecallChatTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS recall_chat_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        draft TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+  }
+
+  Future<({List<Map<String, dynamic>> messages, String draft})>
+      getRecallChatState() async {
+    final db = await database;
+    await _ensureRecallChatTable(db);
+    final rows = await db.query(
+      'recall_chat_state',
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return (messages: <Map<String, dynamic>>[], draft: '');
+    }
+    final rawJson = rows.first['messages_json'] as String? ?? '[]';
+    final draft = rows.first['draft'] as String? ?? '';
+    try {
+      final decoded = json.decode(rawJson);
+      if (decoded is List) {
+        final messages = decoded
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList();
+        return (messages: messages, draft: draft);
+      }
+    } catch (_) {}
+    return (messages: <Map<String, dynamic>>[], draft: draft);
+  }
+
+  Future<List<Map<String, dynamic>>> getRecallMessages() async {
+    final state = await getRecallChatState();
+    return state.messages;
+  }
+
+  Future<void> saveRecallMessages(
+    List<Map<String, dynamic>> messages, {
+    String? draft,
+  }) async {
+    final db = await database;
+    await _ensureRecallChatTable(db);
+    final trimmed = messages.length > _maxRecallMessages
+        ? messages.sublist(messages.length - _maxRecallMessages)
+        : messages;
+    var resolvedDraft = draft;
+    if (resolvedDraft == null) {
+      final rows = await db.query(
+        'recall_chat_state',
+        columns: ['draft'],
+        where: 'id = 1',
+        limit: 1,
+      );
+      resolvedDraft =
+          rows.isNotEmpty ? (rows.first['draft'] as String? ?? '') : '';
+    }
+    await db.insert(
+      'recall_chat_state',
+      {
+        'id': 1,
+        'messages_json': json.encode(trimmed),
+        'draft': resolvedDraft,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> saveRecallDraft(String draft) async {
+    final db = await database;
+    await _ensureRecallChatTable(db);
+    final existing = await db.query(
+      'recall_chat_state',
+      columns: ['messages_json'],
+      where: 'id = 1',
+      limit: 1,
+    );
+    final messagesJson = existing.isNotEmpty
+        ? (existing.first['messages_json'] as String? ?? '[]')
+        : '[]';
+    await db.insert(
+      'recall_chat_state',
+      {
+        'id': 1,
+        'messages_json': messagesJson,
+        'draft': draft,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> clearRecallMessages() async {
+    final db = await database;
+    await _ensureRecallChatTable(db);
+    await db.insert(
+      'recall_chat_state',
+      {
+        'id': 1,
+        'messages_json': '[]',
+        'draft': '',
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 }

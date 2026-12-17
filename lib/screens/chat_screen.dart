@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -8,33 +9,38 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:intl/intl.dart';
-import 'package:audioplayers/audioplayers.dart';
 import 'package:share_plus/share_plus.dart';
 import '../theme/app_theme.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../services/app_help_service.dart';
 import '../services/llm_service.dart';
 import '../utils/error_handler.dart';
+import 'memory_preview_page.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
 
   @override
-  State<ChatScreen> createState() => _ChatScreenState();
+  State<ChatScreen> createState() => ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
+class ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   final _messageController = TextEditingController();
   final _scrollController = ScrollController();
   final _dbHelper = DBHelper();
   final _llmService = LLMService();
   final List<_ChatMessage> _messages = [];
+  List<String> _suggestedPrompts = const [
+    'What did I save recently?',
+    'Summarize my recent screenshots',
+    'What was that 3D animation website?',
+  ];
   final stt.SpeechToText _speechToText = stt.SpeechToText();
-  final AudioPlayer _audioPlayer = AudioPlayer();
   bool _isThinking = false;
   bool _isListening = false;
   bool _speechEnabled = false;
-  String? _playingVoiceId;
+  bool _didLoadSharedHistory = false;
   late AnimationController _dotController;
   late AnimationController _micPulseController;
 
@@ -52,19 +58,248 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
 
     _initSpeech();
-    _audioPlayer.onPlayerComplete.listen((_) {
-      if (mounted) setState(() => _playingVoiceId = null);
-    });
+    _loadSuggestedPrompts();
 
-    // Welcome message
-    _messages.add(
-      _ChatMessage(
-        text:
-            "Hi. I can help you recall anything you have saved: notes, voice clips, screenshots, photos, and links. Ask a specific question and I will search your memory box.\n\nTry: *\"What was that 3D animation website?\"*",
-        isUser: false,
-        timestamp: DateTime.now(),
-      ),
+    // Welcome message shown immediately until SQLite history loads
+    _messages.add(_buildGreetingMessage());
+    unawaited(reloadSharedHistory(applyStoredDraft: true));
+  }
+
+  _ChatMessage _buildGreetingMessage({String? text}) {
+    return _ChatMessage(
+      text: text ??
+          "Hi. I can help you recall anything you have saved: notes, voice clips, screenshots, and photos. Ask a specific question and I will search your memory box.",
+      isUser: false,
+      timestamp: DateTime.now(),
+      isGreeting: true,
     );
+  }
+
+  List<Map<String, dynamic>> _serializeMessages() {
+    return _messages
+        .where((m) => !m.isGreeting)
+        .map(
+          (m) => <String, dynamic>{
+            'text': m.text,
+            'isUser': m.isUser,
+            'timestamp': m.timestamp.millisecondsSinceEpoch,
+            'sourceIds': m.referencedMemories.map((r) => r.id).toList(),
+            'isError': m.isError,
+          },
+        )
+        .toList();
+  }
+
+  String _historySignature(List<_ChatMessage> list) {
+    final buf = StringBuffer();
+    for (final m in list) {
+      if (m.isGreeting) continue;
+      buf
+        ..write(m.isUser ? 'U' : 'A')
+        ..write(':')
+        ..write(m.isError ? 'E' : 'O')
+        ..write(':')
+        ..write(m.timestamp.millisecondsSinceEpoch)
+        ..write(':')
+        ..write(m.text)
+        ..write(':')
+        ..write(m.referencedMemories.map((r) => r.id).join(','))
+        ..write('\x1e');
+    }
+    return buf.toString();
+  }
+
+  Future<void> _persistSharedHistory({String? draft}) async {
+    try {
+      await _dbHelper.saveRecallMessages(_serializeMessages(), draft: draft);
+    } catch (_) {}
+  }
+
+  Future<List<_ChatMessage>> _deserializeMessages(
+    List<Map<String, dynamic>> rawMessages,
+  ) async {
+    List<Memory> allMemories = const [];
+    try {
+      allMemories = await _dbHelper.getMemories();
+    } catch (_) {}
+    final byId = {for (final m in allMemories) m.id: m};
+    final result = <_ChatMessage>[];
+
+    for (final raw in rawMessages) {
+      final text = (raw['text'] ?? '').toString();
+      if (text.trim().isEmpty) continue;
+      final isUser = raw['isUser'] == true;
+      final isError = raw['isError'] == true;
+      final hasSourceIdsKey = raw.containsKey('sourceIds');
+      final tsMs = raw['timestamp'];
+      final timestamp = tsMs is int
+          ? DateTime.fromMillisecondsSinceEpoch(tsMs)
+          : DateTime.now();
+
+      var refs = <Memory>[];
+      if (!isUser && !isError) {
+        final ids = (raw['sourceIds'] as List?)
+                ?.map((e) => e.toString())
+                .toList() ??
+            const <String>[];
+        if (ids.isNotEmpty) {
+          refs = ids.map((id) => byId[id]).whereType<Memory>().toList();
+        } else if (!hasSourceIdsKey && allMemories.isNotEmpty) {
+          refs = _fetchReferencedMemories(text, allMemories);
+        }
+      }
+
+      result.add(
+        _ChatMessage(
+          text: text,
+          isUser: isUser,
+          timestamp: timestamp,
+          referencedMemories: refs,
+          isError: isError,
+        ),
+      );
+    }
+
+    return result;
+  }
+
+  void _applyDraftText(String? draft) {
+    if (draft == null || draft.trim().isEmpty) return;
+    _messageController.text = draft.trim();
+    _messageController.selection = TextSelection.fromPosition(
+      TextPosition(offset: _messageController.text.length),
+    );
+  }
+
+  /// Loads the shared Recall conversation persisted in SQLite so the floating
+  /// bubble popup and full Recall tab always stay in sync.
+  Future<void> reloadSharedHistory({
+    String? draft,
+    List<Map<String, dynamic>>? fallbackMessages,
+    bool applyStoredDraft = false,
+  }) async {
+    if (!mounted) return;
+    if (draft != null && draft.trim().isNotEmpty) {
+      _applyDraftText(draft);
+    }
+    if (_isThinking) return;
+
+    List<Map<String, dynamic>> rawToLoad = const [];
+    var storedDraft = '';
+    var usedFallback = false;
+
+    try {
+      final state = await _dbHelper.getRecallChatState();
+      rawToLoad = state.messages;
+      storedDraft = state.draft;
+      if (rawToLoad.isEmpty &&
+          fallbackMessages != null &&
+          fallbackMessages.isNotEmpty) {
+        rawToLoad = fallbackMessages;
+        usedFallback = true;
+      }
+    } catch (_) {
+      if (fallbackMessages != null && fallbackMessages.isNotEmpty) {
+        rawToLoad = fallbackMessages;
+        usedFallback = true;
+      } else {
+        _didLoadSharedHistory = true;
+        return;
+      }
+    }
+
+    if (!mounted || _isThinking) return;
+
+    if ((draft == null || draft.trim().isEmpty) &&
+        applyStoredDraft &&
+        _messageController.text.isEmpty &&
+        storedDraft.trim().isNotEmpty) {
+      _applyDraftText(storedDraft);
+    }
+
+    final loaded = rawToLoad.isEmpty
+        ? <_ChatMessage>[]
+        : await _deserializeMessages(rawToLoad);
+    if (!mounted || _isThinking) return;
+
+    _didLoadSharedHistory = true;
+
+    if (usedFallback && loaded.isNotEmpty) {
+      unawaited(
+        _dbHelper
+            .saveRecallMessages(
+              loaded
+                  .map(
+                    (m) => <String, dynamic>{
+                      'text': m.text,
+                      'isUser': m.isUser,
+                      'timestamp': m.timestamp.millisecondsSinceEpoch,
+                      'sourceIds':
+                          m.referencedMemories.map((r) => r.id).toList(),
+                      'isError': m.isError,
+                    },
+                  )
+                  .toList(),
+              draft: draft,
+            )
+            .catchError((_) {}),
+      );
+    }
+
+    final currentHasRealMessages = _messages.any((m) => !m.isGreeting);
+    if (loaded.isEmpty) {
+      if (currentHasRealMessages) {
+        setState(() {
+          _messages
+            ..clear()
+            ..add(_buildGreetingMessage());
+        });
+      }
+      return;
+    }
+
+    if (_historySignature(_messages) == _historySignature(loaded)) {
+      return;
+    }
+
+    setState(() {
+      _messages
+        ..clear()
+        ..addAll(loaded);
+      _isThinking = false;
+    });
+    _scrollToBottom();
+  }
+
+  /// Syncs a conversation expanded from the floating bubble's Quick Recall
+  /// popup using SQLite as the single source of truth (falling back to the
+  /// bridge payload only if SQLite has not saved those messages yet).
+  Future<void> importOverlayConversation(
+    List<Map<String, dynamic>> rawMessages, {
+    String? draft,
+  }) async {
+    await reloadSharedHistory(draft: draft, fallbackMessages: rawMessages);
+  }
+
+  Future<void> _loadSuggestedPrompts() async {
+    try {
+      final memories = await _dbHelper.getMemories();
+      if (!mounted || memories.isEmpty) return;
+      final prompts = <String>[];
+      final seen = <String>{};
+      for (final m in memories) {
+        if (m.dontResurface) continue;
+        final t = m.title.trim();
+        if (t.isEmpty || t.toLowerCase().startsWith('untitled')) continue;
+        final short = t.length > 36 ? '${t.substring(0, 33).trim()}...' : t;
+        if (seen.add(short.toLowerCase())) {
+          prompts.add('Tell me about "$short"');
+        }
+        if (prompts.length >= 2) break;
+      }
+      prompts.add('What did I save this week?');
+      setState(() => _suggestedPrompts = prompts.take(3).toList());
+    } catch (_) {}
   }
 
   Future<void> _initSpeech() async {
@@ -138,14 +373,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     setState(() {
       _messages.clear();
       _messages.add(
-        _ChatMessage(
+        _buildGreetingMessage(
           text:
               "Conversation cleared. How can I assist you with your memories today?",
-          isUser: false,
-          timestamp: DateTime.now(),
         ),
       );
     });
+    _messageController.clear();
+    unawaited(_dbHelper.clearRecallMessages().catchError((_) {}));
   }
 
   @override
@@ -154,7 +389,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     _scrollController.dispose();
     _dotController.dispose();
     _micPulseController.dispose();
-    _audioPlayer.dispose();
     _speechToText.stop();
     super.dispose();
   }
@@ -391,6 +625,31 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     final query = _messageController.text.trim();
     if (query.isEmpty || _isThinking) return;
 
+    if (!_didLoadSharedHistory) {
+      await reloadSharedHistory();
+      if (!mounted) return;
+    }
+
+    final builtInAnswer = AppHelpService.matchQuery(query);
+    if (builtInAnswer != null) {
+      setState(() {
+        _messages.add(
+          _ChatMessage(text: query, isUser: true, timestamp: DateTime.now()),
+        );
+        _messages.add(
+          _ChatMessage(
+            text: builtInAnswer,
+            isUser: false,
+            timestamp: DateTime.now(),
+          ),
+        );
+      });
+      _messageController.clear();
+      unawaited(_persistSharedHistory(draft: ''));
+      _scrollToBottom();
+      return;
+    }
+
     setState(() {
       _messages.add(
         _ChatMessage(text: query, isUser: true, timestamp: DateTime.now()),
@@ -398,6 +657,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       _isThinking = true;
     });
     _messageController.clear();
+    unawaited(_persistSharedHistory(draft: ''));
     _scrollToBottom();
 
     try {
@@ -405,6 +665,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       final response = await _llmService.chatWithMemory(query, memories);
       final referenced = _fetchReferencedMemories(response, memories);
 
+      if (!mounted) return;
       setState(() {
         _messages.add(
           _ChatMessage(
@@ -416,18 +677,22 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         );
         _isThinking = false;
       });
+      unawaited(_persistSharedHistory(draft: ''));
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _messages.add(
           _ChatMessage(
             text:
-              "I couldn't reach your AI provider. Please check Settings and try again.\n\n${ErrorHandler.getUserMessage(e)}",
+                "I couldn't reach your AI provider. Please check Settings and try again.\n\n${ErrorHandler.getUserMessage(e)}",
             isUser: false,
             timestamp: DateTime.now(),
+            isError: true,
           ),
         );
         _isThinking = false;
       });
+      unawaited(_persistSharedHistory(draft: ''));
     }
     _scrollToBottom();
   }
@@ -565,8 +830,40 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
             const SizedBox(height: 10),
             _buildSourcesSection(message.referencedMemories),
           ],
+          if (message.isGreeting && _messages.length == 1) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _suggestedPrompts.map((prompt) {
+                return ActionChip(
+                  avatar: const Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 14,
+                    color: AppTheme.secondary,
+                  ),
+                  label: Text(
+                    prompt,
+                    style: GoogleFonts.newsreader(
+                      fontSize: 12.5,
+                      color: AppTheme.primary,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  backgroundColor: Colors.white,
+                  side: BorderSide(
+                    color: AppTheme.primary.withValues(alpha: 0.2),
+                  ),
+                  onPressed: () {
+                    _messageController.text = prompt;
+                    _sendMessage();
+                  },
+                );
+              }).toList(),
+            ),
+          ],
           const SizedBox(height: 6),
-          if (!message.isUser)
+          if (!message.isUser && !message.isGreeting)
             Padding(
               padding: const EdgeInsets.only(left: 4),
               child: Row(
@@ -588,12 +885,11 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                         ),
                         const SizedBox(width: 4),
                         Text(
-                          'RECALL AI',
-                          style: GoogleFonts.jetBrainsMono(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w700,
-                            color: AppTheme.primary,
-                            letterSpacing: 0.8,
+                          'Recall',
+                          style: GoogleFonts.newsreader(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.secondary,
                           ),
                         ),
                       ],
@@ -620,7 +916,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                           const SizedBox(width: 4),
                           Text(
                             'Copy',
-                            style: GoogleFonts.inter(
+                            style: GoogleFonts.newsreader(
                               fontSize: 11,
                               color: AppTheme.outline,
                               fontWeight: FontWeight.w500,
@@ -633,7 +929,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                   const SizedBox(width: 8),
                   Text(
                     '·  ${_formatTime(message.timestamp)}',
-                    style: GoogleFonts.inter(
+                    style: GoogleFonts.newsreader(
                       fontSize: 10.5,
                       color: AppTheme.outline,
                     ),
@@ -665,7 +961,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         gradient: const LinearGradient(
           colors: [
             AppTheme.primary,
-            Color(0xFF6D28D9),
+            Color(0xFF0E6F64),
           ],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
@@ -686,8 +982,8 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       ),
       child: Text(
         message.text,
-        style: GoogleFonts.inter(
-          fontSize: 15,
+        style: GoogleFonts.newsreader(
+          fontSize: 16,
           color: Colors.white,
           fontWeight: FontWeight.w500,
           height: 1.45,
@@ -739,16 +1035,16 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
               }
             },
             styleSheet: MarkdownStyleSheet(
-              p: GoogleFonts.inter(
-                fontSize: 15,
+              p: GoogleFonts.newsreader(
+                fontSize: 16.5,
                 color: const Color(0xFF1F2937),
-                height: 1.55,
+                height: 1.52,
               ),
-              strong: GoogleFonts.inter(
+              strong: GoogleFonts.newsreader(
                 fontWeight: FontWeight.w700,
                 color: AppTheme.primary,
               ),
-              blockquote: GoogleFonts.inter(
+              blockquote: GoogleFonts.newsreader(
                 color: AppTheme.onSurfaceVariant,
                 fontStyle: FontStyle.italic,
               ),
@@ -768,29 +1064,29 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                 fontWeight: FontWeight.w600,
                 decoration: TextDecoration.underline,
               ),
-              listBullet: GoogleFonts.inter(
-                fontSize: 15,
+              listBullet: GoogleFonts.newsreader(
+                fontSize: 16.5,
                 color: AppTheme.primary,
-                fontWeight: FontWeight.bold,
+                fontWeight: FontWeight.w700,
               ),
               blockSpacing: 12.0,
-              h1: GoogleFonts.hankenGrotesk(
+              h1: GoogleFonts.newsreader(
+                fontSize: 20,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.onSurface,
+                height: 1.35,
+              ),
+              h2: GoogleFonts.newsreader(
                 fontSize: 18,
-                fontWeight: FontWeight.bold,
+                fontWeight: FontWeight.w600,
                 color: AppTheme.onSurface,
-                height: 1.4,
+                height: 1.35,
               ),
-              h2: GoogleFonts.hankenGrotesk(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
+              h3: GoogleFonts.newsreader(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w600,
                 color: AppTheme.onSurface,
-                height: 1.4,
-              ),
-              h3: GoogleFonts.hankenGrotesk(
-                fontSize: 15,
-                fontWeight: FontWeight.bold,
-                color: AppTheme.onSurface,
-                height: 1.4,
+                height: 1.35,
               ),
             ),
           ),
@@ -850,7 +1146,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                                     const SizedBox(width: 5),
                                     Text(
                                       label,
-                                      style: GoogleFonts.inter(
+                                      style: GoogleFonts.newsreader(
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
                                         color: AppTheme.primary,
@@ -1020,7 +1316,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                       keyboardType: TextInputType.multiline,
                       minLines: 1,
                       maxLines: 4,
-                      style: GoogleFonts.inter(
+                      style: GoogleFonts.newsreader(
                         fontSize: 15,
                         color: AppTheme.onSurface,
                       ),
@@ -1031,7 +1327,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                         hintText: _isListening
                             ? 'Listening to your question...'
                             : 'Ask Recall...',
-                        hintStyle: GoogleFonts.inter(
+                        hintStyle: GoogleFonts.newsreader(
                           color: _isListening
                               ? AppTheme.typeVoice
                               : AppTheme.onSurfaceVariant.withValues(alpha: 0.6),
@@ -1130,296 +1426,10 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
   }
 
-  void _showMemoryDetailDialog(BuildContext context, Memory memory) {
-    final imagePaths = memory.mediaPaths;
-    final hasImage = imagePaths.isNotEmpty &&
-        (memory.type == MemoryType.photo || memory.type == MemoryType.screenshot);
-    final hasVoice = memory.type == MemoryType.voice && memory.mediaPath != null;
-
-    showDialog(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          final isPlayingThis = _playingVoiceId == memory.id;
-
-          return Dialog(
-            backgroundColor: Colors.transparent,
-            insetPadding: const EdgeInsets.all(16),
-            child: Container(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(context).size.height * 0.85,
-                maxWidth: 600,
-              ),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.2),
-                    blurRadius: 24,
-                    offset: const Offset(0, 8),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Dialog Top Bar
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: AppTheme.getMemoryTypeColor(memory.type.name).withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    AppTheme.getMemoryTypeIcon(memory.type.name),
-                                    size: 14,
-                                    color: AppTheme.getMemoryTypeColor(memory.type.name),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    AppTheme.getMemoryTypeLabel(memory.type.name),
-                                    style: AppTheme.labelCaps.copyWith(
-                                      color: AppTheme.getMemoryTypeColor(memory.type.name),
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              DateFormat("MMM d, yyyy").format(memory.createdAt),
-                              style: AppTheme.labelCaps.copyWith(color: AppTheme.outline),
-                            ),
-                          ],
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close_rounded, color: AppTheme.outline),
-                          onPressed: () {
-                            if (_playingVoiceId == memory.id) {
-                              _audioPlayer.stop();
-                              _playingVoiceId = null;
-                            }
-                            Navigator.of(context).pop();
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Divider(height: 1),
-                  // Dialog Content
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            memory.title,
-                            style: GoogleFonts.hankenGrotesk(
-                              fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                              color: AppTheme.onSurface,
-                            ),
-                          ),
-                          if (hasImage) ...[
-                            const SizedBox(height: 16),
-                            if (imagePaths.length <= 1)
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(12),
-                                child: InteractiveViewer(
-                                  minScale: 0.8,
-                                  maxScale: 4.0,
-                                  child: Image.file(
-                                    File(imagePaths.first),
-                                    width: double.infinity,
-                                    height: 240,
-                                    fit: BoxFit.contain,
-                                    errorBuilder: (_, __, ___) => Container(
-                                      height: 120,
-                                      color: AppTheme.surfaceVariant,
-                                      child: const Center(
-                                        child: Icon(Icons.broken_image, color: AppTheme.outline),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              )
-                            else
-                              _DetailMultiPhotoCarousel(
-                                paths: imagePaths,
-                                onExpand: () {
-                                  final photoItems = imagePaths
-                                      .asMap()
-                                      .entries
-                                      .map((e) => _ReferencedPhotoItem(
-                                            path: e.value,
-                                            memory: memory,
-                                            indexInParent: e.key,
-                                            totalInParent: imagePaths.length,
-                                          ))
-                                      .toList();
-                                  _openPhotoGalleryViewer(context, photoItems, 0);
-                                },
-                              ),
-                          ],
-                          if (hasVoice) ...[
-                            const SizedBox(height: 16),
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: AppTheme.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Row(
-                                children: [
-                                  IconButton.filled(
-                                    icon: Icon(isPlayingThis ? Icons.stop_rounded : Icons.play_arrow_rounded),
-                                    onPressed: () async {
-                                      if (isPlayingThis) {
-                                        await _audioPlayer.stop();
-                                        setDialogState(() => _playingVoiceId = null);
-                                        setState(() => _playingVoiceId = null);
-                                      } else {
-                                        await _audioPlayer.stop();
-                                        await _audioPlayer.play(DeviceFileSource(memory.mediaPath!));
-                                        setDialogState(() => _playingVoiceId = memory.id);
-                                        setState(() => _playingVoiceId = memory.id);
-                                      }
-                                    },
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Text(
-                                      isPlayingThis ? 'Playing audio recording...' : 'Voice Recording',
-                                      style: AppTheme.bodyMd.copyWith(fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                          if (memory.content.isNotEmpty) ...[
-                            const SizedBox(height: 16),
-                            Text(
-                              'CONTENT',
-                              style: AppTheme.labelCaps.copyWith(color: AppTheme.outline),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              memory.content,
-                              style: GoogleFonts.inter(
-                                fontSize: 14.5,
-                                color: AppTheme.onSurface,
-                                height: 1.5,
-                              ),
-                            ),
-                          ],
-                          if (memory.aiAnalysis != null) ...[
-                            if (memory.aiAnalysis!.description.isNotEmpty) ...[
-                              const SizedBox(height: 16),
-                              Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: AppTheme.secondaryFixed.withValues(alpha: 0.2),
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(color: AppTheme.secondaryFixedDim),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        const Icon(Icons.auto_awesome, size: 16, color: AppTheme.secondary),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          'AI Analysis & Description',
-                                          style: GoogleFonts.inter(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: AppTheme.secondary,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      memory.aiAnalysis!.description,
-                                      style: GoogleFonts.inter(
-                                        fontSize: 13,
-                                        color: AppTheme.onSurface,
-                                        height: 1.4,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                            if (memory.aiAnalysis!.extractedUrls.isNotEmpty) ...[
-                              const SizedBox(height: 14),
-                              Text(
-                                'EXTRACTED LINKS',
-                                style: AppTheme.labelCaps.copyWith(color: AppTheme.outline),
-                              ),
-                              const SizedBox(height: 6),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: memory.aiAnalysis!.extractedUrls.map((url) {
-                                  return ActionChip(
-                                    avatar: const Icon(Icons.open_in_new, size: 14, color: AppTheme.primary),
-                                    label: Text(url, style: const TextStyle(fontSize: 12)),
-                                    onPressed: () async {
-                                      final uri = Uri.parse(url);
-                                      if (await canLaunchUrl(uri)) {
-                                        await launchUrl(uri, mode: LaunchMode.externalApplication);
-                                      }
-                                    },
-                                  );
-                                }).toList(),
-                              ),
-                            ],
-                          ],
-                          if (memory.tags.isNotEmpty) ...[
-                            const SizedBox(height: 16),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: memory.tags.map((tag) {
-                                return Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.tertiaryContainer.withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(100),
-                                  ),
-                                  child: Text(
-                                    '#$tag',
-                                    style: AppTheme.labelCaps.copyWith(color: AppTheme.tertiaryContainer),
-                                  ),
-                                );
-                              }).toList(),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
+  void _openMemoryPreview(BuildContext context, Memory memory) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MemoryPreviewPage(memory: memory),
       ),
     );
   }
@@ -1436,7 +1446,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
           items: photoItems,
           initialIndex: initialIndex,
           onShowMemoryDetail: (mem) {
-            _showMemoryDetailDialog(context, mem);
+            _openMemoryPreview(ctx, mem);
           },
         ),
       ),
@@ -1471,7 +1481,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF8B5CF6).withValues(alpha: 0.1),
+                  color: AppTheme.secondary.withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Row(
@@ -1480,16 +1490,15 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                     const Icon(
                       Icons.photo_library_rounded,
                       size: 13,
-                      color: Color(0xFF8B5CF6),
+                      color: AppTheme.secondary,
                     ),
                     const SizedBox(width: 5),
                     Text(
-                      'ATTACHED PHOTOS (${photoItems.length})',
-                      style: GoogleFonts.jetBrainsMono(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        color: const Color(0xFF8B5CF6),
-                        letterSpacing: 0.8,
+                      'Attached photos (${photoItems.length})',
+                      style: GoogleFonts.newsreader(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.secondary,
                       ),
                     ),
                   ],
@@ -1498,7 +1507,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
               const SizedBox(width: 8),
               Text(
                 'Tap to zoom & inspect',
-                style: GoogleFonts.inter(
+                style: GoogleFonts.newsreader(
                   fontSize: 10.5,
                   color: AppTheme.outline,
                 ),
@@ -1592,7 +1601,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                     children: [
                       Text(
                         displayTitle,
-                        style: GoogleFonts.inter(
+                        style: GoogleFonts.newsreader(
                           color: Colors.white,
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
@@ -1603,7 +1612,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                       const SizedBox(height: 2),
                       Text(
                         _formatHumanDate(mem.createdAt),
-                        style: GoogleFonts.inter(
+                        style: GoogleFonts.newsreader(
                           color: Colors.white.withValues(alpha: 0.75),
                           fontSize: 9.5,
                         ),
@@ -1690,7 +1699,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                     ),
                     const SizedBox(width: 5),
                     Text(
-                      'SOURCES (${memories.length})',
+                      'Sources (${memories.length})',
                       style: GoogleFonts.jetBrainsMono(
                         fontSize: 10.5,
                         fontWeight: FontWeight.w700,
@@ -1704,15 +1713,16 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
             ],
           ),
         ),
-        SizedBox(
-          height: 76,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            clipBehavior: Clip.none,
-            itemCount: memories.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
-            itemBuilder: (context, idx) =>
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          child: Row(
+            children: [
+              for (var idx = 0; idx < memories.length; idx++) ...[
+                if (idx > 0) const SizedBox(width: 10),
                 _buildReferencedMemoryCard(memories[idx]),
+              ],
+            ],
           ),
         ),
       ],
@@ -1732,22 +1742,22 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
 
     switch (memory.type) {
       case MemoryType.photo:
-        badgeColor = const Color(0xFF8B5CF6);
+        badgeColor = AppTheme.typePhoto;
         typeIcon = Icons.image_rounded;
         typeLabel = 'Photo';
         break;
       case MemoryType.screenshot:
-        badgeColor = const Color(0xFF06B6D4);
+        badgeColor = AppTheme.typeScreenshot;
         typeIcon = Icons.screenshot_rounded;
         typeLabel = 'Screenshot';
         break;
       case MemoryType.voice:
-        badgeColor = const Color(0xFFF59E0B);
+        badgeColor = AppTheme.typeVoice;
         typeIcon = Icons.mic_rounded;
         typeLabel = 'Voice';
         break;
       case MemoryType.text:
-        badgeColor = const Color(0xFF3B82F6);
+        badgeColor = AppTheme.typeText;
         typeIcon = Icons.article_rounded;
         typeLabel = 'Note';
         break;
@@ -1770,7 +1780,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     final formattedDate = _formatHumanDate(memory.createdAt);
 
     return InkWell(
-      onTap: () => _showMemoryDetailDialog(context, memory),
+      onTap: () => _openMemoryPreview(context, memory),
       borderRadius: BorderRadius.circular(14),
       child: Container(
         width: 220,
@@ -1874,8 +1884,8 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                   const SizedBox(height: 3),
                   Text(
                     displayTitle,
-                    style: GoogleFonts.inter(
-                      fontSize: 12.5,
+                    style: GoogleFonts.newsreader(
+                      fontSize: 14,
                       fontWeight: FontWeight.w600,
                       color: AppTheme.onSurface,
                       height: 1.2,
@@ -1888,7 +1898,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                     isMulti
                         ? '$formattedDate · ${imagePaths.length} photos'
                         : formattedDate,
-                    style: GoogleFonts.inter(
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: GoogleFonts.newsreader(
                       fontSize: 10.5,
                       color: AppTheme.outline,
                     ),
@@ -1928,12 +1940,16 @@ class _ChatMessage {
   final bool isUser;
   final DateTime timestamp;
   final List<Memory> referencedMemories;
+  final bool isGreeting;
+  final bool isError;
 
   _ChatMessage({
     required this.text,
     required this.isUser,
     required this.timestamp,
     this.referencedMemories = const [],
+    this.isGreeting = false,
+    this.isError = false,
   });
 }
 
@@ -1949,204 +1965,6 @@ class _ReferencedPhotoItem {
     required this.indexInParent,
     required this.totalInParent,
   });
-}
-
-class _DetailMultiPhotoCarousel extends StatefulWidget {
-  final List<String> paths;
-  final VoidCallback? onExpand;
-
-  const _DetailMultiPhotoCarousel({
-    required this.paths,
-    this.onExpand,
-  });
-
-  @override
-  State<_DetailMultiPhotoCarousel> createState() =>
-      _DetailMultiPhotoCarouselState();
-}
-
-class _DetailMultiPhotoCarouselState extends State<_DetailMultiPhotoCarousel> {
-  int _currentPage = 0;
-  late final PageController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = PageController();
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final total = widget.paths.length;
-
-    return Column(
-      children: [
-        Stack(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Container(
-                height: 260,
-                color: Colors.black.withValues(alpha: 0.05),
-                child: PageView.builder(
-                  controller: _controller,
-                  itemCount: total,
-                  onPageChanged: (idx) => setState(() => _currentPage = idx),
-                  itemBuilder: (context, index) {
-                    return InteractiveViewer(
-                      minScale: 0.8,
-                      maxScale: 4.0,
-                      child: Image.file(
-                        File(widget.paths[index]),
-                        width: double.infinity,
-                        height: 260,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) => Container(
-                          height: 140,
-                          color: AppTheme.surfaceVariant,
-                          child: const Center(
-                            child: Icon(Icons.broken_image,
-                                color: AppTheme.outline),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ),
-            // Top Counter Badge
-            Positioned(
-              top: 10,
-              left: 10,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.photo_library_rounded,
-                        size: 12, color: Colors.white),
-                    const SizedBox(width: 5),
-                    Text(
-                      '${_currentPage + 1} of $total',
-                      style: GoogleFonts.jetBrainsMono(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            // Full screen expand button on top right
-            if (widget.onExpand != null)
-              Positioned(
-                top: 10,
-                right: 10,
-                child: GestureDetector(
-                  onTap: widget.onExpand,
-                  child: Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.65),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.fullscreen_rounded,
-                      size: 18,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ),
-            // Prev button
-            if (_currentPage > 0)
-              Positioned(
-                left: 6,
-                top: 0,
-                bottom: 0,
-                child: Center(
-                  child: GestureDetector(
-                    onTap: () {
-                      _controller.previousPage(
-                        duration: const Duration(milliseconds: 250),
-                        curve: Curves.easeInOut,
-                      );
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.chevron_left_rounded,
-                          color: Colors.white, size: 22),
-                    ),
-                  ),
-                ),
-              ),
-            // Next button
-            if (_currentPage < total - 1)
-              Positioned(
-                right: 6,
-                top: 0,
-                bottom: 0,
-                child: Center(
-                  child: GestureDetector(
-                    onTap: () {
-                      _controller.nextPage(
-                        duration: const Duration(milliseconds: 250),
-                        curve: Curves.easeInOut,
-                      );
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.chevron_right_rounded,
-                          color: Colors.white, size: 22),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        // Indicator dots
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: List.generate(total, (index) {
-            return AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              margin: const EdgeInsets.symmetric(horizontal: 3),
-              width: _currentPage == index ? 16 : 6,
-              height: 6,
-              decoration: BoxDecoration(
-                color: _currentPage == index
-                    ? AppTheme.primary
-                    : AppTheme.outlineVariant,
-                borderRadius: BorderRadius.circular(3),
-              ),
-            );
-          }),
-        ),
-      ],
-    );
-  }
 }
 
 class _PhotoGalleryViewer extends StatefulWidget {
@@ -2365,10 +2183,10 @@ class _PhotoGalleryViewerState extends State<_PhotoGalleryViewer> {
                             children: [
                               Text(
                                 mem.title,
-                                style: GoogleFonts.hankenGrotesk(
+                                style: GoogleFonts.newsreader(
                                   color: Colors.white,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
+                                  fontSize: 17.5,
+                                  fontWeight: FontWeight.w600,
                                 ),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -2376,7 +2194,7 @@ class _PhotoGalleryViewerState extends State<_PhotoGalleryViewer> {
                               const SizedBox(height: 2),
                               Text(
                                 DateFormat("MMMM d, yyyy").format(mem.createdAt),
-                                style: GoogleFonts.inter(
+                                style: GoogleFonts.newsreader(
                                   color: Colors.white70,
                                   fontSize: 12,
                                 ),
@@ -2553,7 +2371,7 @@ class CodeBlockBuilder extends MarkdownElementBuilder {
                         const SizedBox(width: 4),
                         Text(
                           'Copy',
-                          style: GoogleFonts.inter(
+                          style: GoogleFonts.newsreader(
                             color: const Color(0xffcccccc),
                             fontSize: 11,
                             fontWeight: FontWeight.w500,

@@ -35,6 +35,9 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            // Keep R8 disabled until proguard-rules.pro is added and more build RAM is available.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }

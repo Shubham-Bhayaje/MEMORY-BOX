@@ -22,9 +22,10 @@ void main() {
 void overlayMain() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(
-    const MaterialApp(
+    MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: OverlayBubbleWidget(),
+      theme: AppTheme.theme,
+      home: const OverlayBubbleWidget(),
     ),
   );
 }

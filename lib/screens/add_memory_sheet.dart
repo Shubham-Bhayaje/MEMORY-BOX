@@ -1,17 +1,25 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:record/record.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:intl/intl.dart';
 import '../theme/app_theme.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../services/home_widget_service.dart';
 import '../services/llm_service.dart';
+import '../services/location_context_service.dart';
+import '../services/reminder_service.dart';
 import '../utils/error_handler.dart';
 import '../utils/input_validator.dart';
+import '../utils/memory_links.dart';
+import '../utils/memory_text_utils.dart';
 
 class AddMemorySheet extends StatefulWidget {
   final VoidCallback onMemoryAdded;
@@ -21,6 +29,7 @@ class AddMemorySheet extends StatefulWidget {
   final List<File>? initialImages;
   final bool autoProcess;
   final List<String>? initialTags;
+  final ValueChanged<Memory>? onOpenRelated;
 
   const AddMemorySheet({
     super.key,
@@ -31,6 +40,7 @@ class AddMemorySheet extends StatefulWidget {
     this.initialImages,
     this.autoProcess = false,
     this.initialTags,
+    this.onOpenRelated,
   });
 
   @override
@@ -42,28 +52,52 @@ class _AddMemorySheetState extends State<AddMemorySheet>
   final _titleController = TextEditingController();
   final _contentController = TextEditingController();
   final _tagController = TextEditingController();
+  final _aiSummaryController = TextEditingController();
+  final _aiOcrController = TextEditingController();
   final _dbHelper = DBHelper();
   final _llmService = LLMService();
   final _imagePicker = ImagePicker();
   final _audioRecorder = AudioRecorder();
+  final _audioPlayer = AudioPlayer();
   final stt.SpeechToText _speechToText = stt.SpeechToText();
 
   String _selectedType = 'text';
   List<File> _selectedImages = [];
   String? _voicePath;
   bool _isRecording = false;
+  bool _isPlayingPreview = false;
+  int _recordingSeconds = 0;
+  Timer? _recordingTimer;
+  StreamSubscription<void>? _playerCompleteSub;
   bool _isAnalyzing = false;
   bool _isTranscribing = false;
+  bool _isStructuringVoice = false;
   bool _isEnhancingText = false;
+  bool _isFetchingLocation = false;
   bool _isSaving = false;
   AIAnalysis? _aiAnalysis;
+  bool _showAiSummaryField = false;
+  bool _showAiOcrField = false;
   List<String> _tags = [];
+  double? _latitude;
+  double? _longitude;
+  String? _locationName;
+  String? _weatherSummary;
+  DateTime? _reminderAt;
+  List<Memory> _relatedMemories = [];
+  bool _showFullTranscript = true;
   late AnimationController _pulseController;
   bool _speechEnabled = false;
   bool _useSystemSTT = true;
   bool _isFromShare = false;
 
   final FocusNode _contentFocusNode = FocusNode();
+
+  bool get _canSave =>
+      _titleController.text.trim().isNotEmpty ||
+      _contentController.text.trim().isNotEmpty ||
+      _selectedImages.isNotEmpty ||
+      _voicePath != null;
 
   @override
   void initState() {
@@ -73,13 +107,27 @@ class _AddMemorySheetState extends State<AddMemorySheet>
       duration: const Duration(milliseconds: 1200),
     );
     _contentFocusNode.addListener(() {
-      setState(() {});
+      if (mounted) setState(() {});
+    });
+    _titleController.addListener(() {
+      if (mounted) setState(() {});
+    });
+    _contentController.addListener(() {
+      if (mounted) setState(() {});
+    });
+    _playerCompleteSub = _audioPlayer.onPlayerComplete.listen((_) {
+      if (mounted) setState(() => _isPlayingPreview = false);
     });
 
     _loadSTTSetting();
     _hydrateEditState();
     _hydrateInitialType();
     _hydrateSharedContent();
+    if (widget.memoryToEdit == null) {
+      _autoCaptureLocationIfEnabled();
+    } else {
+      _loadRelatedMemories(widget.memoryToEdit!);
+    }
   }
 
   void _hydrateInitialType() {
@@ -119,6 +167,12 @@ class _AddMemorySheetState extends State<AddMemorySheet>
     // Pre-fill images
     if (widget.initialImages != null && widget.initialImages!.isNotEmpty) {
       _selectedImages = List<File>.from(widget.initialImages!);
+      final isScreenshot = _selectedImages.any(
+        (f) => MemoryTextUtils.looksLikeScreenshot(f.path),
+      );
+      if (isScreenshot) {
+        _selectedType = 'screenshot';
+      }
     }
 
     // Pre-fill tags
@@ -152,9 +206,18 @@ class _AddMemorySheetState extends State<AddMemorySheet>
 
     _selectedType = memory.type.name;
     _titleController.text = memory.title;
-    _contentController.text = memory.content;
+    _contentController.text = _extractUserOnlyContent(memory);
     _tags = List<String>.from(memory.tags);
     _aiAnalysis = memory.aiAnalysis;
+    _syncAiControllersFromAnalysis(memory.aiAnalysis);
+    _latitude = memory.latitude;
+    _longitude = memory.longitude;
+    _locationName = memory.locationName;
+    _weatherSummary = memory.weatherSummary;
+    _reminderAt = memory.reminderAt;
+    if (memory.aiAnalysis?.hasStructuredVoice == true) {
+      _showFullTranscript = false;
+    }
 
     if (memory.type == MemoryType.voice) {
       _voicePath = memory.mediaPath;
@@ -166,6 +229,39 @@ class _AddMemorySheetState extends State<AddMemorySheet>
           .where((f) => f.existsSync())
           .toList();
     }
+  }
+
+  /// Removes legacy `\n\n---\n\n`-joined AI description / OCR blocks from
+  /// `memory.content` so Edit Memory doesn't show the same text twice.
+  String _extractUserOnlyContent(Memory memory) {
+    final raw = memory.content.trim();
+    final ai = memory.aiAnalysis;
+    if (raw.isEmpty || ai == null) return raw;
+
+    final rawDesc = ai.description.trim().toLowerCase();
+    final cleanDesc = MemoryTextUtils.cleanDescription(
+      ai.description,
+      title: memory.title.trim(),
+    ).toLowerCase();
+    final rawOcr = ai.extractedText.trim().toLowerCase();
+
+    final parts = raw.contains('\n\n---\n\n')
+        ? raw
+            .split('\n\n---\n\n')
+            .map((p) => p.trim())
+            .where((p) => p.isNotEmpty)
+            .toList()
+        : [raw];
+
+    final userParts = parts.where((part) {
+      final lower = part.toLowerCase();
+      final isDesc = (rawDesc.isNotEmpty && lower == rawDesc) ||
+          (cleanDesc.isNotEmpty && lower == cleanDesc);
+      final isOcr = rawOcr.isNotEmpty && lower == rawOcr;
+      return !isDesc && !isOcr;
+    }).toList();
+
+    return userParts.join('\n\n');
   }
 
   Future<void> _loadSTTSetting() async {
@@ -180,13 +276,39 @@ class _AddMemorySheetState extends State<AddMemorySheet>
     }
   }
 
+  void _syncAiControllersFromAnalysis(AIAnalysis? analysis) {
+    if (analysis == null) {
+      _aiSummaryController.clear();
+      _aiOcrController.clear();
+      _showAiSummaryField = false;
+      _showAiOcrField = false;
+      return;
+    }
+    final noteLower = _contentController.text.trim().toLowerCase();
+    final cleanSummary = MemoryTextUtils.cleanDescription(
+      analysis.description,
+      title: _titleController.text.trim(),
+    ).trim();
+    final ocrText = analysis.extractedText.trim();
+    _aiSummaryController.text = cleanSummary;
+    _aiOcrController.text = ocrText;
+    _showAiSummaryField =
+        cleanSummary.isNotEmpty && cleanSummary.toLowerCase() != noteLower;
+    _showAiOcrField = ocrText.isNotEmpty && ocrText.toLowerCase() != noteLower;
+  }
+
   @override
   void dispose() {
+    _recordingTimer?.cancel();
+    _playerCompleteSub?.cancel();
     _titleController.dispose();
     _contentController.dispose();
     _tagController.dispose();
+    _aiSummaryController.dispose();
+    _aiOcrController.dispose();
     _pulseController.dispose();
     _audioRecorder.dispose();
+    _audioPlayer.dispose();
     _contentFocusNode.dispose();
     super.dispose();
   }
@@ -204,11 +326,7 @@ class _AddMemorySheetState extends State<AddMemorySheet>
         bool hasScreenshot = false;
         final newFiles = <File>[];
         for (final picked in pickedList) {
-          final pathLower = picked.path.toLowerCase();
-          if (pathLower.contains('screenshot') ||
-              pathLower.contains('screencap') ||
-              pathLower.contains('screen_shot') ||
-              pathLower.contains('screen-shot')) {
+          if (MemoryTextUtils.looksLikeScreenshot(picked.path)) {
             hasScreenshot = true;
           }
           newFiles.add(File(picked.path));
@@ -216,8 +334,8 @@ class _AddMemorySheetState extends State<AddMemorySheet>
 
         setState(() {
           _selectedImages.addAll(newFiles);
-          if (_selectedType == 'photo' && hasScreenshot) {
-            _selectedType = 'screenshot';
+          if (_selectedType == 'photo' || _selectedType == 'screenshot') {
+            _selectedType = hasScreenshot ? 'screenshot' : 'photo';
           }
           _aiAnalysis = null;
         });
@@ -255,13 +373,27 @@ class _AddMemorySheetState extends State<AddMemorySheet>
         _selectedType,
       );
       if (!mounted) return;
+      if (_llmService.isFallbackAnalysis(analysis)) {
+        ErrorHandler.showErrorSnackBar(
+          context,
+          message: _llmService.extractFallbackError(analysis),
+          onRetry: _analyzeImage,
+        );
+        return;
+      }
       setState(() {
         _aiAnalysis = analysis;
         if (_titleController.text.trim().isEmpty) {
-          _titleController.text = analysis.description.isNotEmpty
-              ? _compactTitle(analysis.description)
-              : 'Untitled ${AppTheme.getMemoryTypeLabel(_selectedType)}';
+          final rawCandidate =
+              analysis.title.isNotEmpty ? analysis.title : analysis.description;
+          final cleaned = MemoryTextUtils.cleanSubjectTitle(
+            rawCandidate,
+            userNote: _contentController.text.trim(),
+            fallback: 'Untitled ${AppTheme.getMemoryTypeLabel(_selectedType)}',
+          );
+          _titleController.text = cleaned;
         }
+        _syncAiControllersFromAnalysis(analysis);
         for (final tag in analysis.tags) {
           final clean = InputValidator.sanitizeTag(tag);
           if (clean.isNotEmpty && !_tags.contains(clean)) {
@@ -327,9 +459,17 @@ class _AddMemorySheetState extends State<AddMemorySheet>
       );
 
       if (!mounted) return;
+      _recordingTimer?.cancel();
       setState(() {
         _isRecording = true;
+        _isPlayingPreview = false;
+        _recordingSeconds = 0;
         _voicePath = path;
+      });
+      _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted && _isRecording) {
+          setState(() => _recordingSeconds++);
+        }
       });
       _pulseController.repeat(reverse: true);
 
@@ -366,6 +506,8 @@ class _AddMemorySheetState extends State<AddMemorySheet>
       if (_useSystemSTT && _speechEnabled) {
         await _speechToText.stop();
       }
+      _recordingTimer?.cancel();
+      _recordingTimer = null;
       _pulseController.stop();
       _pulseController.reset();
 
@@ -380,6 +522,8 @@ class _AddMemorySheetState extends State<AddMemorySheet>
         _transcribeVoice(path);
       }
     } catch (e) {
+      _recordingTimer?.cancel();
+      _recordingTimer = null;
       if (!mounted) return;
       setState(() => _isRecording = false);
       ErrorHandler.showErrorSnackBar(
@@ -408,6 +552,9 @@ class _AddMemorySheetState extends State<AddMemorySheet>
           _titleController.text = _titleFromText(transcription);
         }
       });
+      if (transcription.trim().length >= 20) {
+        unawaited(_structureVoiceTranscript(silent: true));
+      }
     } catch (e) {
       if (!mounted) return;
       ErrorHandler.showErrorSnackBar(
@@ -481,22 +628,84 @@ class _AddMemorySheetState extends State<AddMemorySheet>
 
       final isEditing = widget.memoryToEdit != null;
       final typeLabel = AppTheme.getMemoryTypeLabel(_selectedType);
+      final trimmedTitle = title.trim();
+      final trimmedContent = content.trim();
+      final resolvedTitle = trimmedTitle.isNotEmpty
+          ? MemoryTextUtils.cleanSubjectTitle(
+              trimmedTitle,
+              fallback: trimmedTitle,
+            )
+          : MemoryTextUtils.cleanSubjectTitle(
+              _aiAnalysis?.title.isNotEmpty == true
+                  ? _aiAnalysis!.title
+                  : (_aiAnalysis?.description ?? ''),
+              userNote: trimmedContent,
+              fallback: 'Untitled $typeLabel',
+            );
+      final editedSummary = _showAiSummaryField
+          ? MemoryTextUtils.cleanDescription(
+              _aiSummaryController.text.trim(),
+              title: resolvedTitle,
+            )
+          : MemoryTextUtils.cleanDescription(
+              _aiAnalysis?.description ?? '',
+              title: resolvedTitle,
+            );
+      final editedOcr = _showAiOcrField
+          ? _aiOcrController.text.trim()
+          : (_aiAnalysis?.extractedText ?? '');
+      final cleanedAnalysis = _aiAnalysis == null
+          ? null
+          : AIAnalysis(
+              title: resolvedTitle,
+              description: _aiAnalysis!.hasStructuredVoice
+                  ? MemoryTextUtils.cleanDescription(
+                      _aiAnalysis!.description,
+                      title: resolvedTitle,
+                    )
+                  : editedSummary,
+              extractedText: _aiAnalysis!.hasStructuredVoice
+                  ? _aiAnalysis!.extractedText
+                  : editedOcr,
+              extractedUrls: _aiAnalysis!.extractedUrls,
+              tags: _aiAnalysis!.tags,
+              summary: _aiAnalysis!.summary,
+              keyPoints: _aiAnalysis!.keyPoints,
+              actionItems: _aiAnalysis!.actionItems,
+            );
       final memory = Memory(
         id: isEditing ? widget.memoryToEdit!.id : const Uuid().v4(),
         type: MemoryType.fromJson(_selectedType),
-        title: title.trim().isNotEmpty ? title.trim() : 'Untitled $typeLabel',
-        content: content.trim(),
+        title: resolvedTitle,
+        content: trimmedContent,
         mediaPath: savedMediaPath,
-        aiAnalysis: _aiAnalysis,
+        aiAnalysis: cleanedAnalysis,
         tags: _tags
             .map(InputValidator.sanitizeTag)
             .where((tag) => tag.isNotEmpty)
             .toSet()
             .toList(),
         createdAt: isEditing ? widget.memoryToEdit!.createdAt : DateTime.now(),
+        isPinned: isEditing ? widget.memoryToEdit!.isPinned : false,
+        dontResurface: isEditing ? widget.memoryToEdit!.dontResurface : false,
+        latitude: _latitude,
+        longitude: _longitude,
+        locationName: _locationName,
+        weatherSummary: _weatherSummary,
+        reminderAt: _reminderAt,
       );
 
       await _dbHelper.insertMemory(memory);
+      if (memory.reminderAt != null) {
+        await ReminderService.instance.scheduleReminder(
+          memoryId: memory.id,
+          title: memory.title,
+          reminderAt: memory.reminderAt!,
+        );
+      } else if (isEditing && widget.memoryToEdit?.reminderAt != null) {
+        await ReminderService.instance.cancelReminder(memory.id);
+      }
+      unawaited(HomeWidgetService.instance.refreshWidget());
       widget.onMemoryAdded();
 
       if (mounted) {
@@ -568,17 +777,19 @@ class _AddMemorySheetState extends State<AddMemorySheet>
 
   @override
   Widget build(BuildContext context) {
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    
+    final media = MediaQuery.of(context);
+    final keyboardInset = media.viewInsets.bottom;
+    final navBarInset = keyboardInset > 0 ? 0.0 : media.padding.bottom;
+
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
+      padding: EdgeInsets.only(bottom: keyboardInset),
       child: ClipRRect(
         borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Container(
             constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(context).size.height * 0.92,
+              maxHeight: media.size.height * 0.92,
             ),
             decoration: BoxDecoration(
               color: Colors.white.withOpacity(0.95),
@@ -604,20 +815,20 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                 _buildHeader(),
                 Expanded(
                   child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                    padding: EdgeInsets.fromLTRB(24, 0, 24, 24 + navBarInset),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _buildTypeSelector(),
-                        const SizedBox(height: 24),
+                        const SizedBox(height: 16),
                         TextField(
                           controller: _titleController,
                           textInputAction: TextInputAction.next,
                           style: AppTheme.titleSm,
                           decoration: InputDecoration(
-                            hintText: 'Title',
+                            hintText: 'Title (optional)',
                             hintStyle: AppTheme.titleSm.copyWith(
-                              color: AppTheme.onSurfaceVariant.withOpacity(0.5),
+                              color: AppTheme.onSurfaceVariant.withOpacity(0.7),
                             ),
                             border: InputBorder.none,
                             enabledBorder: InputBorder.none,
@@ -632,9 +843,15 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                         if (_selectedType == 'photo' ||
                             _selectedType == 'screenshot')
                           _buildImagePicker(),
-                        const SizedBox(height: 24),
+                        const SizedBox(height: 16),
+                        _buildContextAndReminderRow(),
+                        if (_relatedMemories.isNotEmpty) ...[
+                          const SizedBox(height: 16),
+                          _buildRelatedMemoriesSection(),
+                        ],
+                        const SizedBox(height: 20),
                         _buildTagInput(),
-                        const SizedBox(height: 32),
+                        const SizedBox(height: 28),
                         _buildSaveButton(),
                       ],
                     ),
@@ -722,22 +939,24 @@ class _AddMemorySheetState extends State<AddMemorySheet>
 
   Widget _buildTypeSelector() {
     final types = [
-      {'key': 'text', 'icon': Icons.notes_rounded, 'label': 'Text'},
-      {'key': 'photo', 'icon': Icons.photo_camera_rounded, 'label': 'Photo'},
-      {'key': 'screenshot', 'icon': Icons.screenshot_monitor_rounded, 'label': 'Screen'},
+      {'key': 'text', 'icon': Icons.notes_rounded, 'label': 'Notes'},
+      {'key': 'photo', 'icon': Icons.image_rounded, 'label': 'Image'},
       {'key': 'voice', 'icon': Icons.mic_rounded, 'label': 'Voice'},
     ];
 
     return GridView.count(
-      crossAxisCount: 4,
+      padding: EdgeInsets.zero,
+      crossAxisCount: 3,
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       mainAxisSpacing: 8,
       crossAxisSpacing: 8,
-      childAspectRatio: 1.15,
+      childAspectRatio: 1.55,
       children: types.map((type) {
         final key = type['key'] as String;
-        final isSelected = _selectedType == key;
+        final isSelected = key == 'photo'
+            ? (_selectedType == 'photo' || _selectedType == 'screenshot')
+            : _selectedType == key;
         
         return Material(
           color: isSelected ? AppTheme.primaryContainer.withOpacity(0.1) : AppTheme.surface,
@@ -779,7 +998,7 @@ class _AddMemorySheetState extends State<AddMemorySheet>
     );
   }
 
-  Widget _buildTextInput() {
+  Widget _buildTextInput({bool showAiCard = true}) {
     final isFocused = _contentFocusNode.hasFocus;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -833,7 +1052,7 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                 ? null
                 : _enhanceTextNote,
             icon: const Icon(Icons.auto_awesome, size: 18),
-            label: const Text('AI Assist'),
+            label: const Text('Suggest title & tags'),
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.secondary,
               foregroundColor: Colors.white,
@@ -845,7 +1064,9 @@ class _AddMemorySheetState extends State<AddMemorySheet>
               ),
             ),
           ),
-        if (_aiAnalysis != null) ...[
+        if (showAiCard &&
+            _aiAnalysis != null &&
+            !_aiAnalysis!.hasStructuredVoice) ...[
           const SizedBox(height: 12),
           _buildAIResultCard(),
         ],
@@ -865,6 +1086,14 @@ class _AddMemorySheetState extends State<AddMemorySheet>
         title: _titleController.text.trim(),
       );
       if (!mounted) return;
+      if (_llmService.isFallbackAnalysis(analysis)) {
+        ErrorHandler.showErrorSnackBar(
+          context,
+          message: _llmService.extractFallbackError(analysis),
+          onRetry: _enhanceTextNote,
+        );
+        return;
+      }
       setState(() {
         _aiAnalysis = analysis;
         // Auto-fill title if empty and AI returned something useful
@@ -1007,7 +1236,7 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      'Recording...',
+                      'Recording... ${_formatDuration(_recordingSeconds)}',
                       style: AppTheme.labelCaps.copyWith(color: AppTheme.error),
                     ),
                   ],
@@ -1019,7 +1248,9 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                 )
               else if (_voicePath != null)
                 Text(
-                  'Voice Note Recorded',
+                  _recordingSeconds > 0
+                      ? 'Voice Note Recorded (${_formatDuration(_recordingSeconds)})'
+                      : 'Voice Note Recorded',
                   style: AppTheme.labelCaps,
                 )
               else
@@ -1031,19 +1262,97 @@ class _AddMemorySheetState extends State<AddMemorySheet>
           ),
         ),
         if (!_isRecording && !_isTranscribing && _voicePath != null) ...[
-          const SizedBox(height: 16),
-          OutlinedButton.icon(
-            onPressed: () => _transcribeVoice(_voicePath!),
-            icon: const Icon(Icons.auto_awesome),
-            label: const Text('Transcribe with AI'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: AppTheme.secondary,
-              side: const BorderSide(color: AppTheme.secondary),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _toggleVoicePreview,
+                  icon: Icon(
+                    _isPlayingPreview
+                        ? Icons.stop_rounded
+                        : Icons.play_arrow_rounded,
+                  ),
+                  label: Text(_isPlayingPreview ? 'Stop Preview' : 'Play Preview'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => _transcribeVoice(_voicePath!),
+                  icon: const Icon(Icons.auto_awesome),
+                  label: const Text('Transcribe'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.secondary,
+                    side: const BorderSide(color: AppTheme.secondary),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (_contentController.text.trim().isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: _isStructuringVoice
+                  ? null
+                  : () => _structureVoiceTranscript(silent: false),
+              icon: _isStructuringVoice
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.summarize_outlined, size: 17),
+              label: Text(
+                _isStructuringVoice
+                    ? 'Structuring...'
+                    : (_aiAnalysis?.hasStructuredVoice == true
+                        ? 'Re-structure Voice Note'
+                        : 'Structure with AI'),
+              ),
             ),
           ),
         ],
+        if (_aiAnalysis?.hasStructuredVoice == true) ...[
+          const SizedBox(height: 12),
+          _buildStructuredVoiceCard(_aiAnalysis!),
+        ],
         const SizedBox(height: 16),
-        _buildTextInput(),
+        if (_aiAnalysis?.hasStructuredVoice == true)
+          InkWell(
+            onTap: () =>
+                setState(() => _showFullTranscript = !_showFullTranscript),
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                children: [
+                  Icon(
+                    _showFullTranscript
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 18,
+                    color: AppTheme.primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    _showFullTranscript
+                        ? 'Hide full transcript'
+                        : 'Show full transcript',
+                    style: AppTheme.labelCaps.copyWith(
+                      color: AppTheme.primary,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (_aiAnalysis?.hasStructuredVoice != true || _showFullTranscript)
+          _buildTextInput(),
       ],
     );
   }
@@ -1158,6 +1467,32 @@ class _AddMemorySheetState extends State<AddMemorySheet>
               ),
             ),
           ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Detected as:',
+                style: AppTheme.bodyMd.copyWith(
+                  fontSize: 12,
+                  color: AppTheme.onSurfaceVariant,
+                ),
+              ),
+              ChoiceChip(
+                label: const Text('Photos'),
+                selected: _selectedType == 'photo',
+                onSelected: (_) => setState(() => _selectedType = 'photo'),
+                visualDensity: VisualDensity.compact,
+              ),
+              ChoiceChip(
+                label: const Text('Screenshots'),
+                selected: _selectedType == 'screenshot',
+                onSelected: (_) => setState(() => _selectedType = 'screenshot'),
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
           const SizedBox(height: 12),
           Row(
             children: [
@@ -1189,10 +1524,6 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                 foregroundColor: Colors.white,
               ),
             ),
-          if (_aiAnalysis != null) ...[
-            const SizedBox(height: 12),
-            _buildAIResultCard(),
-          ],
         ] else ...[
           Row(
             children: [
@@ -1244,20 +1575,442 @@ class _AddMemorySheetState extends State<AddMemorySheet>
             ],
           ),
         ],
+        if (_aiAnalysis != null) ...[
+          const SizedBox(height: 12),
+          _buildAIResultCard(),
+        ],
         const SizedBox(height: 16),
-        _buildTextInput(),
+        _buildTextInput(showAiCard: false),
+      ],
+    );
+  }
+
+  Future<void> _autoCaptureLocationIfEnabled() async {
+    try {
+      final ctx = await LocationContextService.instance.captureContext(
+        onlyIfEnabled: true,
+        includeWeather: true,
+      );
+      if (!mounted || ctx == null) return;
+      setState(() {
+        _latitude = ctx.latitude;
+        _longitude = ctx.longitude;
+        _locationName = ctx.locationName;
+        _weatherSummary = ctx.weatherSummary;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _captureLocationNow() async {
+    setState(() => _isFetchingLocation = true);
+    try {
+      var hasPerm = await LocationContextService.instance.hasPermission();
+      if (!hasPerm) {
+        hasPerm = await LocationContextService.instance.requestPermission();
+      }
+      if (!hasPerm) {
+        if (mounted) {
+          _showSnack('Location permission is needed to attach place & weather.');
+        }
+        return;
+      }
+      final ctx = await LocationContextService.instance.captureContext(
+        onlyIfEnabled: false,
+        includeWeather: true,
+      );
+      if (!mounted) return;
+      if (ctx == null) {
+        _showSnack('Could not determine location right now.');
+        return;
+      }
+      setState(() {
+        _latitude = ctx.latitude;
+        _longitude = ctx.longitude;
+        _locationName = ctx.locationName;
+        _weatherSummary = ctx.weatherSummary;
+      });
+    } finally {
+      if (mounted) setState(() => _isFetchingLocation = false);
+    }
+  }
+
+  Future<void> _loadRelatedMemories(Memory target) async {
+    try {
+      final all = await _dbHelper.getMemories();
+      final related = MemoryLinks.findRelatedMemories(target, all, limit: 3);
+      if (!mounted) return;
+      setState(() => _relatedMemories = related);
+    } catch (_) {}
+  }
+
+  Future<void> _structureVoiceTranscript({required bool silent}) async {
+    final transcript = _contentController.text.trim();
+    if (transcript.isEmpty || _isStructuringVoice) return;
+
+    setState(() => _isStructuringVoice = true);
+    try {
+      final analysis = await _llmService.structureVoiceTranscript(
+        transcript,
+        title: _titleController.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _aiAnalysis = analysis;
+        if (_titleController.text.trim().isEmpty &&
+            analysis.title.trim().isNotEmpty) {
+          _titleController.text = analysis.title.trim();
+        }
+        for (final tag in analysis.tags) {
+          final clean = InputValidator.sanitizeTag(tag);
+          if (clean.isNotEmpty && !_tags.contains(clean)) {
+            _tags.add(clean);
+          }
+        }
+        _showFullTranscript = false;
+      });
+      if (!silent) {
+        _showSnack('Voice note structured into summary & action items.');
+      }
+    } catch (e) {
+      if (!mounted || silent) return;
+      ErrorHandler.showErrorSnackBar(
+        context,
+        message: 'Could not structure voice note. ${ErrorHandler.getUserMessage(e)}',
+        onRetry: () => _structureVoiceTranscript(silent: false),
+      );
+    } finally {
+      if (mounted) setState(() => _isStructuringVoice = false);
+    }
+  }
+
+  Future<void> _pickReminder() async {
+    final now = DateTime.now();
+    final tonight = DateTime(now.year, now.month, now.day, 20, 0);
+    final tomorrowMorning = DateTime(now.year, now.month, now.day + 1, 9, 0);
+
+    final selected = await showModalBottomSheet<DateTime?>(
+      context: context,
+      backgroundColor: AppTheme.surfaceContainerLowest,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Set Reminder',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.timer_outlined),
+              title: const Text('In 1 hour'),
+              onTap: () => Navigator.of(ctx).pop(
+                now.add(const Duration(hours: 1)),
+              ),
+            ),
+            if (tonight.isAfter(now))
+              ListTile(
+                leading: const Icon(Icons.nightlight_round),
+                title: const Text('Tonight at 8:00 PM'),
+                onTap: () => Navigator.of(ctx).pop(tonight),
+              ),
+            ListTile(
+              leading: const Icon(Icons.wb_sunny_outlined),
+              title: const Text('Tomorrow at 9:00 AM'),
+              onTap: () => Navigator.of(ctx).pop(tomorrowMorning),
+            ),
+            ListTile(
+              leading: const Icon(Icons.event_rounded),
+              title: const Text('Pick date & time...'),
+              onTap: () async {
+                final date = await showDatePicker(
+                  context: ctx,
+                  initialDate: _reminderAt ?? tomorrowMorning,
+                  firstDate: now,
+                  lastDate: now.add(const Duration(days: 365 * 5)),
+                );
+                if (date == null || !ctx.mounted) return;
+                final time = await showTimePicker(
+                  context: ctx,
+                  initialTime: TimeOfDay.fromDateTime(
+                    _reminderAt ?? tomorrowMorning,
+                  ),
+                );
+                if (time == null || !ctx.mounted) return;
+                Navigator.of(ctx).pop(
+                  DateTime(date.year, date.month, date.day, time.hour, time.minute),
+                );
+              },
+            ),
+            if (_reminderAt != null)
+              ListTile(
+                leading: const Icon(Icons.clear_rounded, color: AppTheme.error),
+                title: const Text(
+                  'Clear reminder',
+                  style: TextStyle(color: AppTheme.error),
+                ),
+                onTap: () => Navigator.of(ctx).pop(DateTime.fromMillisecondsSinceEpoch(0)),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    if (selected == null || !mounted) return;
+    if (selected.millisecondsSinceEpoch == 0) {
+      setState(() => _reminderAt = null);
+    } else {
+      setState(() => _reminderAt = selected);
+    }
+  }
+
+  Widget _buildContextAndReminderRow() {
+    final locationLabel = [
+      if (_locationName != null && _locationName!.trim().isNotEmpty)
+        _locationName!.trim()
+      else if (_latitude != null && _longitude != null)
+        '${_latitude!.toStringAsFixed(2)}, ${_longitude!.toStringAsFixed(2)}',
+      if (_weatherSummary != null && _weatherSummary!.trim().isNotEmpty)
+        _weatherSummary!.trim(),
+    ].join(' · ');
+
+    final reminderLabel = _reminderAt != null
+        ? DateFormat('MMM d, h:mm a').format(_reminderAt!)
+        : null;
+
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        InputChip(
+          avatar: _isFetchingLocation
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(
+                  Icons.location_on_outlined,
+                  size: 16,
+                  color: locationLabel.isNotEmpty
+                      ? AppTheme.primary
+                      : AppTheme.onSurfaceVariant,
+                ),
+          label: Text(
+            locationLabel.isNotEmpty ? locationLabel : 'Add location',
+            style: const TextStyle(fontSize: 12),
+          ),
+          onPressed: _isFetchingLocation ? null : _captureLocationNow,
+          onDeleted: locationLabel.isNotEmpty
+              ? () => setState(() {
+                    _latitude = null;
+                    _longitude = null;
+                    _locationName = null;
+                    _weatherSummary = null;
+                  })
+              : null,
+        ),
+        InputChip(
+          avatar: Icon(
+            reminderLabel != null
+                ? Icons.notifications_active_rounded
+                : Icons.notifications_none_rounded,
+            size: 16,
+            color: reminderLabel != null
+                ? AppTheme.secondary
+                : AppTheme.onSurfaceVariant,
+          ),
+          label: Text(
+            reminderLabel ?? 'Add reminder',
+            style: const TextStyle(fontSize: 12),
+          ),
+          onPressed: _pickReminder,
+          onDeleted: reminderLabel != null
+              ? () => setState(() => _reminderAt = null)
+              : null,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStructuredVoiceCard(AIAnalysis analysis) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.primary.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.primary.withValues(alpha: 0.18)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.auto_awesome, size: 15, color: AppTheme.primary),
+              const SizedBox(width: 6),
+              Text(
+                'Structured voice summary',
+                style: AppTheme.labelCaps.copyWith(
+                  color: AppTheme.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+          if (analysis.summary.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              analysis.summary.trim(),
+              style: AppTheme.bodyMd.copyWith(fontWeight: FontWeight.w600),
+            ),
+          ],
+          if (analysis.keyPoints.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              'Key points',
+              style: AppTheme.labelCaps.copyWith(color: AppTheme.outline),
+            ),
+            const SizedBox(height: 4),
+            ...analysis.keyPoints.map(
+              (pt) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('• ', style: TextStyle(fontWeight: FontWeight.bold)),
+                    Expanded(child: Text(pt, style: AppTheme.bodyMd)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          if (analysis.actionItems.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Action items',
+                  style: AppTheme.labelCaps.copyWith(color: AppTheme.secondary),
+                ),
+                TextButton.icon(
+                  onPressed: _pickReminder,
+                  icon: const Icon(Icons.alarm_add_rounded, size: 14),
+                  label: const Text('Remind me', style: TextStyle(fontSize: 11.5)),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                ),
+              ],
+            ),
+            ...analysis.actionItems.map(
+              (item) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.check_box_outline_blank_rounded,
+                      size: 15,
+                      color: AppTheme.secondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(child: Text(item, style: AppTheme.bodyMd)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRelatedMemoriesSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.hub_outlined, size: 16, color: AppTheme.primary),
+            const SizedBox(width: 6),
+            Text(
+              'Related memories',
+              style: AppTheme.labelCaps.copyWith(
+                color: AppTheme.primary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: _relatedMemories.map((related) {
+            return ActionChip(
+              avatar: const Icon(Icons.link_rounded, size: 15),
+              label: Text(
+                related.title.isNotEmpty ? related.title : 'Memory',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+              onPressed: () {
+                if (widget.onOpenRelated != null) {
+                  Navigator.of(context).pop();
+                  widget.onOpenRelated!(related);
+                }
+              },
+            );
+          }).toList(),
+        ),
       ],
     );
   }
 
   Widget _buildAIResultCard() {
-    final analysis = _aiAnalysis!;
+    final showSummary = _showAiSummaryField;
+    final showOcr = _showAiOcrField;
+
+    if (!showSummary && !showOcr) {
+      return const SizedBox.shrink();
+    }
+
+    InputDecoration aiFieldDecoration(String hint) => InputDecoration(
+          hintText: hint,
+          hintStyle: AppTheme.bodyMd.copyWith(color: AppTheme.outline),
+          filled: true,
+          fillColor: AppTheme.surfaceContainerLowest,
+          contentPadding: const EdgeInsets.all(12),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide(
+              color: AppTheme.outlineVariant.withValues(alpha: 0.6),
+            ),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide(
+              color: AppTheme.outlineVariant.withValues(alpha: 0.6),
+            ),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: const BorderSide(color: AppTheme.secondary),
+          ),
+        );
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: AppTheme.secondary.withOpacity(0.05),
+        color: AppTheme.secondary.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppTheme.secondary.withOpacity(0.2)),
+        border: Border.all(color: AppTheme.secondary.withValues(alpha: 0.2)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1270,38 +2023,66 @@ class _AddMemorySheetState extends State<AddMemorySheet>
                 color: AppTheme.secondary,
               ),
               const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  showSummary ? 'AI summary' : 'Text in image',
+                  style: AppTheme.labelCaps.copyWith(
+                    color: AppTheme.secondary,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              const Icon(
+                Icons.edit_outlined,
+                size: 14,
+                color: AppTheme.outline,
+              ),
+              const SizedBox(width: 4),
               Text(
-                'AI Analysis',
-                style: AppTheme.labelCaps.copyWith(
-                  color: AppTheme.secondary,
-                  fontWeight: FontWeight.bold,
+                'Editable',
+                style: AppTheme.bodyMd.copyWith(
+                  fontSize: 11.5,
+                  color: AppTheme.outline,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Text(
-            analysis.description,
-            style: AppTheme.bodyMd.copyWith(color: AppTheme.onSurfaceVariant),
-          ),
-          if (analysis.extractedText.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: AppTheme.surfaceContainerLowest,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: AppTheme.outlineVariant.withOpacity(0.5)),
+          if (showSummary) ...[
+            const SizedBox(height: 10),
+            TextField(
+              controller: _aiSummaryController,
+              minLines: 2,
+              maxLines: 5,
+              style: AppTheme.bodyMd.copyWith(
+                color: AppTheme.onSurface,
+                height: 1.45,
               ),
-              child: Text(
-                analysis.extractedText,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontFamily: 'monospace',
+              decoration: aiFieldDecoration('Edit AI summary…'),
+            ),
+          ],
+          if (showOcr) ...[
+            if (showSummary) ...[
+              const SizedBox(height: 12),
+              Text(
+                'Text in image',
+                style: AppTheme.labelCaps.copyWith(
                   color: AppTheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
+              const SizedBox(height: 6),
+            ] else
+              const SizedBox(height: 10),
+            TextField(
+              controller: _aiOcrController,
+              minLines: 3,
+              maxLines: 10,
+              style: AppTheme.bodyMd.copyWith(
+                fontSize: 13.5,
+                height: 1.45,
+                color: AppTheme.onSurface,
+              ),
+              decoration: aiFieldDecoration('Edit extracted text…'),
             ),
           ],
         ],
@@ -1387,22 +2168,52 @@ class _AddMemorySheetState extends State<AddMemorySheet>
     );
   }
 
+  String _formatDuration(int totalSeconds) {
+    final minutes = (totalSeconds ~/ 60).toString().padLeft(2, '0');
+    final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  Future<void> _toggleVoicePreview() async {
+    final path = _voicePath;
+    if (path == null) return;
+    try {
+      if (_isPlayingPreview) {
+        await _audioPlayer.stop();
+        if (mounted) setState(() => _isPlayingPreview = false);
+      } else {
+        await _audioPlayer.play(DeviceFileSource(path));
+        if (mounted) setState(() => _isPlayingPreview = true);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(
+        context,
+        message: ErrorHandler.getUserMessage(e),
+      );
+    }
+  }
+
   Widget _buildSaveButton() {
+    final enabled = !_isSaving && _canSave;
     return InkWell(
-      onTap: _isSaving ? null : _saveMemory,
+      onTap: enabled ? _saveMemory : null,
       borderRadius: BorderRadius.circular(12),
       child: Container(
         height: 56,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(12),
-          gradient: AppTheme.fabGradient,
-          boxShadow: [
-            BoxShadow(
-              color: AppTheme.primary.withOpacity(0.2),
-              blurRadius: 20,
-              offset: const Offset(0, 4),
-            ),
-          ],
+          gradient: enabled ? AppTheme.fabGradient : null,
+          color: enabled ? null : AppTheme.surfaceContainerHigh,
+          boxShadow: enabled
+              ? [
+                  BoxShadow(
+                    color: AppTheme.primary.withValues(alpha: 0.2),
+                    blurRadius: 20,
+                    offset: const Offset(0, 4),
+                  ),
+                ]
+              : [],
         ),
         child: Center(
           child: _isSaving
@@ -1417,11 +2228,17 @@ class _AddMemorySheetState extends State<AddMemorySheet>
               : Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    const Icon(Icons.save, color: Colors.white, size: 20),
+                    Icon(
+                      Icons.save,
+                      color: enabled ? Colors.white : AppTheme.outline,
+                      size: 20,
+                    ),
                     const SizedBox(width: 8),
                     Text(
-                      'Persist to Memory',
-                      style: AppTheme.titleSm.copyWith(color: Colors.white),
+                      'Save',
+                      style: AppTheme.titleSm.copyWith(
+                        color: enabled ? Colors.white : AppTheme.outline,
+                      ),
                     ),
                   ],
                 ),

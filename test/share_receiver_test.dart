@@ -139,7 +139,7 @@ void main() {
           w is TextField &&
           w.controller != null &&
           w.controller!.text.isNotEmpty &&
-          w.decoration?.hintText == 'Title');
+          w.decoration?.hintText == 'Title (optional)');
       expect(titleField, findsOneWidget);
 
       final contentField = find.byWidgetPredicate((w) =>

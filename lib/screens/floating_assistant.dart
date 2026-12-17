@@ -10,24 +10,31 @@ import 'package:uuid/uuid.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/rendering.dart';
 import '../theme/app_theme.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../services/app_help_service.dart';
 import '../services/llm_service.dart';
+import '../utils/memory_text_utils.dart';
+import 'memory_preview_page.dart';
 
 enum AssistantModalMode { none, text, photo, screenshot, voice, reply }
 
 class FloatingAssistantOverlay extends StatefulWidget {
   final GlobalKey screenshotKey;
   final VoidCallback onMemoryAdded;
+  final VoidCallback? onOpenRecall;
   final bool showBubble;
 
   const FloatingAssistantOverlay({
     super.key,
     required this.screenshotKey,
     required this.onMemoryAdded,
+    this.onOpenRecall,
     this.showBubble = true,
   });
 
@@ -123,6 +130,7 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
   bool _isListening = false;
   bool _isThinking = false;
   String _listeningTranscript = "";
+  String _lastAskedQuery = "";
   String _aiReplyText = "";
   bool _isTtsSpeaking = false;
   List<Memory> _referencedMemories = [];
@@ -160,7 +168,16 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
   Future<void> _initSpeechRecognizer() async {
     try {
       _speechEnabled = await _speechToText.initialize(
-        onStatus: (status) => debugPrint('Assistant STT status: $status'),
+        onStatus: (status) {
+          debugPrint('Assistant STT status: $status');
+          if ((status == 'done' || status == 'notListening') &&
+              mounted &&
+              _isListening &&
+              _listeningTranscript.trim().isNotEmpty &&
+              _listeningTranscript != 'Listening...') {
+            _stopAndQueryAssistant();
+          }
+        },
         onError: (error) => debugPrint('Assistant STT error: $error'),
       );
     } catch (e) {
@@ -175,13 +192,13 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
       await _flutterTts.setVolume(1.0);
       await _flutterTts.setPitch(1.0);
       _flutterTts.setStartHandler(() {
-        setState(() => _isTtsSpeaking = true);
+        if (mounted) setState(() => _isTtsSpeaking = true);
       });
       _flutterTts.setCompletionHandler(() {
-        setState(() => _isTtsSpeaking = false);
+        if (mounted) setState(() => _isTtsSpeaking = false);
       });
       _flutterTts.setErrorHandler((msg) {
-        setState(() => _isTtsSpeaking = false);
+        if (mounted) setState(() => _isTtsSpeaking = false);
       });
     } catch (e) {
       debugPrint('Failed to initialize TTS: $e');
@@ -518,8 +535,9 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
   // --- LONG PRESS VOICE ASSISTANT ---
   Future<void> _startVoiceAssistant() async {
     HapticFeedback.mediumImpact();
+    _closeAllOverlays();
+    if (!mounted) return;
     setState(() {
-      _closeAllOverlays();
       _isListening = true;
       _listeningTranscript = "Listening...";
     });
@@ -534,9 +552,14 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
       if (_speechEnabled) {
         await _speechToText.listen(
           onResult: (result) {
+            if (!mounted || !_isListening) return;
             setState(() {
               _listeningTranscript = result.recognizedWords;
             });
+            if (result.finalResult &&
+                result.recognizedWords.trim().isNotEmpty) {
+              _stopAndQueryAssistant();
+            }
           },
           listenOptions: stt.SpeechListenOptions(
             listenMode: stt.ListenMode.confirmation,
@@ -545,8 +568,8 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
           ),
         );
 
-        // Simple timeout to auto-ask if user stops speaking
-        Future.delayed(const Duration(seconds: 8), () {
+        // Fallback timeout in case STT status callback does not fire.
+        Future.delayed(const Duration(seconds: 10), () {
           if (mounted &&
               _isListening &&
               _listeningTranscript != "Listening..." &&
@@ -555,26 +578,27 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
           }
         });
       } else {
+        if (!mounted) return;
         setState(() {
           _isListening = false;
-          _showToast("Speech Recognition not supported on this device");
         });
+        _showToast("Speech Recognition not supported on this device");
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isListening = false;
-        _showToast("Failed to start voice listener");
       });
+      _showToast("Failed to start voice listener");
     }
   }
 
   Future<void> _stopAndQueryAssistant() async {
     if (!_isListening) return;
-    await _speechToText.stop();
-    _pulseController.stop();
-
     final query = _listeningTranscript.trim();
     if (query.isEmpty || query == "Listening...") {
+      await _speechToText.stop();
+      _pulseController.stop();
       _closeAllOverlays();
       _showToast("No speech detected");
       return;
@@ -583,12 +607,29 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
     setState(() {
       _isListening = false;
       _isThinking = true;
+      _lastAskedQuery = query;
     });
+    await _speechToText.stop();
+    _pulseController.stop();
+
+    final builtInAnswer = AppHelpService.matchQuery(query);
+    if (builtInAnswer != null) {
+      if (!mounted) return;
+      setState(() {
+        _isThinking = false;
+        _modalMode = AssistantModalMode.reply;
+        _aiReplyText = builtInAnswer;
+        _referencedMemories = [];
+      });
+      await _flutterTts.speak(AppHelpService.stripForSpeech(builtInAnswer));
+      return;
+    }
 
     try {
       final memories = await _dbHelper.getMemories();
       final reply = await _llmService.chatWithMemory(query, memories);
       final referenced = _fetchReferencedMemories(reply, memories);
+      if (!mounted) return;
 
       setState(() {
         _isThinking = false;
@@ -597,11 +638,12 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
         _referencedMemories = referenced;
       });
 
-      // Play audio response
+      // Play audio response alongside the rich popup.
       await _flutterTts.speak(
         reply.replaceAll(RegExp(r'\[([^\]]+)\]\([^\)]+\)'), r'$1'),
-      ); // Strip raw links for TTS
+      );
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isThinking = false;
         _modalMode = AssistantModalMode.reply;
@@ -1395,14 +1437,20 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
       color: Colors.transparent,
       child: Container(
         constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.7,
+          maxHeight: MediaQuery.of(context).size.height * 0.72,
         ),
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: AppTheme.border, width: 1.5),
-          boxShadow: AppTheme.mediumShadow,
+          color: AppTheme.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: AppTheme.outlineVariant),
+          boxShadow: [
+            BoxShadow(
+              color: AppTheme.primary.withValues(alpha: 0.22),
+              blurRadius: 24,
+              offset: const Offset(0, 8),
+            ),
+          ],
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1411,33 +1459,50 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
             Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.all(8),
+                  padding: const EdgeInsets.all(7),
                   decoration: BoxDecoration(
-                    color: AppTheme.primary.withOpacity(0.1),
+                    color: AppTheme.secondary.withValues(alpha: 0.12),
                     shape: BoxShape.circle,
                   ),
                   child: const Icon(
-                    Icons.psychology_rounded,
-                    color: AppTheme.primary,
-                    size: 22,
+                    Icons.auto_awesome_rounded,
+                    color: AppTheme.secondary,
+                    size: 19,
                   ),
                 ),
-                const SizedBox(width: 12),
-                const Text(
-                  'AI Assistant Reply',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: AppTheme.textPrimary,
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Recall Answer',
+                    style: GoogleFonts.newsreader(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.primary,
+                    ),
                   ),
                 ),
-                const Spacer(),
                 IconButton(
+                  tooltip: 'Copy answer',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(
+                    Icons.copy_rounded,
+                    size: 19,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: _aiReplyText));
+                    _showToast('Copied answer');
+                  },
+                ),
+                IconButton(
+                  tooltip: _isTtsSpeaking ? 'Stop speaking' : 'Read aloud',
+                  visualDensity: VisualDensity.compact,
                   icon: Icon(
                     _isTtsSpeaking
                         ? Icons.volume_up_rounded
                         : Icons.volume_mute_rounded,
-                    color: AppTheme.primary,
+                    color: AppTheme.secondary,
+                    size: 21,
                   ),
                   onPressed: () {
                     if (_isTtsSpeaking) {
@@ -1455,48 +1520,95 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                 ),
               ],
             ),
-            const Divider(color: AppTheme.border, height: 24),
-            Expanded(
+            if (_lastAskedQuery.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppTheme.outlineVariant),
+                ),
+                child: Text(
+                  '“$_lastAskedQuery”',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.newsreader(
+                    fontSize: 13.5,
+                    fontStyle: FontStyle.italic,
+                    color: AppTheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+            const Divider(color: AppTheme.outlineVariant, height: 20),
+            Flexible(
               child: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     MarkdownBody(
                       data: _aiReplyText,
+                      selectable: true,
                       onTapLink: (text, href, title) async {
-                        if (href != null) {
-                          final uri = Uri.parse(href);
-                          if (await canLaunchUrl(uri)) {
+                        if (href == null) return;
+                        final uri = MemoryTextUtils.normalizeExternalUri(href);
+                        if (uri == null) return;
+                        try {
+                          final ok = await launchUrl(
+                            uri,
+                            mode: LaunchMode.externalApplication,
+                          );
+                          if (!ok) {
                             await launchUrl(
                               uri,
-                              mode: LaunchMode.externalApplication,
+                              mode: LaunchMode.platformDefault,
                             );
                           }
-                        }
+                        } catch (_) {}
                       },
                       styleSheet: MarkdownStyleSheet(
-                        p: const TextStyle(
-                          fontSize: 14,
-                          color: AppTheme.textPrimary,
+                        p: GoogleFonts.newsreader(
+                          fontSize: 15,
+                          color: AppTheme.onSurface,
                           height: 1.5,
                         ),
-                        strong: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: AppTheme.textPrimary,
-                        ),
-                        em: const TextStyle(
-                          fontStyle: FontStyle.italic,
-                          color: AppTheme.textSecondary,
-                        ),
-                        a: const TextStyle(
+                        strong: GoogleFonts.newsreader(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
                           color: AppTheme.primary,
+                        ),
+                        em: GoogleFonts.newsreader(
+                          fontSize: 15,
+                          fontStyle: FontStyle.italic,
+                          color: AppTheme.onSurfaceVariant,
+                        ),
+                        listBullet: GoogleFonts.newsreader(
+                          fontSize: 15,
+                          color: AppTheme.secondary,
+                        ),
+                        a: GoogleFonts.newsreader(
+                          fontSize: 15,
+                          color: AppTheme.secondary,
                           decoration: TextDecoration.underline,
                         ),
-                        blockSpacing: 12.0,
+                        blockSpacing: 10.0,
                       ),
                     ),
                     if (_referencedMemories.isNotEmpty) ...[
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 14),
+                      Text(
+                        'Sources',
+                        style: GoogleFonts.newsreader(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.onSurfaceVariant,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
                       ..._referencedMemories
                           .map((memory) => _buildReferencedMemoryCard(memory)),
                     ],
@@ -1514,26 +1626,34 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                   final url = link['url'] ?? '';
                   return Container(
                     decoration: BoxDecoration(
-                      color: AppTheme.surfaceAlt,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: AppTheme.border),
+                      color: AppTheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: AppTheme.outlineVariant),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         InkWell(
                           onTap: () async {
-                            final uri = Uri.parse(url);
-                            if (await canLaunchUrl(uri)) {
-                              await launchUrl(
+                            final uri =
+                                MemoryTextUtils.normalizeExternalUri(url);
+                            if (uri == null) return;
+                            try {
+                              final ok = await launchUrl(
                                 uri,
                                 mode: LaunchMode.externalApplication,
                               );
-                            }
+                              if (!ok) {
+                                await launchUrl(
+                                  uri,
+                                  mode: LaunchMode.platformDefault,
+                                );
+                              }
+                            } catch (_) {}
                           },
                           borderRadius: const BorderRadius.only(
-                            topLeft: Radius.circular(16),
-                            bottomLeft: Radius.circular(16),
+                            topLeft: Radius.circular(14),
+                            bottomLeft: Radius.circular(14),
                           ),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
@@ -1541,37 +1661,48 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                               vertical: 6,
                             ),
                             child: Row(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
                                 const Icon(
                                   Icons.link_rounded,
                                   size: 13,
-                                  color: AppTheme.primary,
+                                  color: AppTheme.secondary,
                                 ),
                                 const SizedBox(width: 4),
-                                Text(
-                                  label,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppTheme.textSecondary,
+                                ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 160),
+                                  child: Text(
+                                    label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.newsreader(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppTheme.primary,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
-                        Container(height: 14, width: 1, color: AppTheme.border),
+                        Container(
+                          height: 14,
+                          width: 1,
+                          color: AppTheme.outlineVariant,
+                        ),
                         IconButton(
-                          icon: const Icon(Icons.copy_rounded, size: 11),
-                          color: AppTheme.textSecondary,
+                          icon: const Icon(Icons.copy_rounded, size: 12),
+                          color: AppTheme.onSurfaceVariant,
                           padding: const EdgeInsets.symmetric(horizontal: 6),
                           constraints: const BoxConstraints(
-                            minWidth: 24,
-                            minHeight: 24,
+                            minWidth: 26,
+                            minHeight: 26,
                           ),
                           onPressed: () {
                             Clipboard.setData(ClipboardData(text: url));
-                            _showToast('Copied link: $url');
+                            _showToast('Copied link');
                           },
                         ),
                       ],
@@ -1580,10 +1711,52 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                 }).toList(),
               ),
             ],
-            const SizedBox(height: 16),
-            ElevatedButton(
-              onPressed: _closeAllOverlays,
-              child: const Text('Close'),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _startVoiceAssistant,
+                  icon: const Icon(Icons.mic_rounded, size: 17),
+                  label: const Text('Ask again'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.primary,
+                    side: const BorderSide(color: AppTheme.outlineVariant),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    minimumSize: Size.zero,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (widget.onOpenRecall != null)
+                  TextButton(
+                    onPressed: () {
+                      _closeAllOverlays();
+                      widget.onOpenRecall?.call();
+                    },
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppTheme.secondary,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: const Text('Open Recall'),
+                  ),
+                const Spacer(),
+                ElevatedButton(
+                  onPressed: _closeAllOverlays,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.secondary,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 9,
+                    ),
+                    minimumSize: Size.zero,
+                  ),
+                  child: const Text('Close'),
+                ),
+              ],
             ),
           ],
         ),
@@ -2021,23 +2194,30 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
         imagePaths.isNotEmpty &&
         (memory.type == MemoryType.photo ||
             memory.type == MemoryType.screenshot);
+    final dateLabel = DateFormat('MMM d, y').format(memory.createdAt);
 
     return Container(
       margin: const EdgeInsets.only(top: 8),
       decoration: BoxDecoration(
-        color: AppTheme.surfaceAlt,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.border),
+        color: AppTheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.outlineVariant),
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(15),
+        borderRadius: BorderRadius.circular(13),
         child: Material(
           color: Colors.transparent,
           child: InkWell(
             onTap: () {
-              if (hasImage) {
-                _showImageDialog(context, memory);
-              }
+              _flutterTts.stop();
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => MemoryPreviewPage(
+                    memory: memory,
+                    onChanged: widget.onMemoryAdded,
+                  ),
+                ),
+              );
             },
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2045,27 +2225,27 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                 if (hasImage)
                   Image.file(
                     File(imagePaths.first),
-                    height: 120,
+                    height: 112,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
-                      height: 60,
+                      height: 54,
                       color: AppTheme.surface,
                       child: const Center(
                         child: Icon(
                           Icons.broken_image_rounded,
-                          color: AppTheme.textTertiary,
+                          color: AppTheme.outline,
                         ),
                       ),
                     ),
                   ),
                 Padding(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.all(10),
                   child: Row(
                     children: [
                       Container(
                         padding: const EdgeInsets.all(6),
                         decoration: BoxDecoration(
-                          color: color.withOpacity(0.12),
+                          color: color.withValues(alpha: 0.12),
                           shape: BoxShape.circle,
                         ),
                         child: Icon(
@@ -2081,27 +2261,30 @@ class FloatingAssistantOverlayState extends State<FloatingAssistantOverlay>
                           children: [
                             Text(
                               memory.title,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                                color: AppTheme.textPrimary,
+                              style: GoogleFonts.newsreader(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.primary,
                               ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            if (hasImage) ...[
-                              const SizedBox(height: 2),
-                              const Text(
-                                'Tap to view full image',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: AppTheme.primary,
-                                  fontWeight: FontWeight.w600,
-                                ),
+                            Text(
+                              dateLabel,
+                              style: GoogleFonts.newsreader(
+                                fontSize: 11.5,
+                                color: AppTheme.onSurfaceVariant,
                               ),
-                            ],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ],
                         ),
+                      ),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: AppTheme.outline,
                       ),
                     ],
                   ),

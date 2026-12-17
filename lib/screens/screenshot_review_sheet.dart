@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -5,9 +6,15 @@ import 'package:uuid/uuid.dart';
 import '../theme/app_theme.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../services/home_widget_service.dart';
 import '../services/llm_service.dart';
+import '../services/location_context_service.dart';
+import '../services/reminder_service.dart';
 import '../utils/error_handler.dart';
 import '../utils/input_validator.dart';
+import '../utils/memory_text_utils.dart';
+import '../widgets/image_crop_dialog.dart';
+import '../widgets/memory_context_chips.dart';
 
 /// A dedicated bottom sheet for reviewing auto-detected screenshots.
 /// Shows the screenshot preview, runs AI analysis automatically,
@@ -30,36 +37,139 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
     with SingleTickerProviderStateMixin {
   final _contextController = TextEditingController();
   final _titleController = TextEditingController();
+  final _aiSummaryController = TextEditingController();
+  final _aiOcrController = TextEditingController();
   final _dbHelper = DBHelper();
   final _llmService = LLMService();
 
-  bool _isAnalyzing = true;
+  bool _isAnalyzing = false;
   bool _isSaving = false;
+  bool _isFetchingLocation = false;
+  bool _hasCropped = false;
+  bool _showAiSummaryField = false;
+  bool _showAiOcrField = false;
+  late File _currentFile;
   AIAnalysis? _aiAnalysis;
   final List<String> _tags = ['screenshot', 'auto-captured'];
+  double? _latitude;
+  double? _longitude;
+  String? _locationName;
+  String? _weatherSummary;
+  DateTime? _reminderAt;
   late AnimationController _pulseController;
   String? _analysisError;
 
   @override
   void initState() {
     super.initState();
+    _currentFile = widget.screenshotFile;
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
     );
-    // Auto-analyze immediately
-    _autoAnalyze();
+    // Do NOT auto-send screenshots to AI — let the user crop or inspect first.
+    _autoCaptureLocationIfEnabled();
+  }
+
+  Future<void> _autoCaptureLocationIfEnabled() async {
+    try {
+      final ctx = await LocationContextService.instance.captureContext(
+        onlyIfEnabled: true,
+        includeWeather: true,
+      );
+      if (!mounted || ctx == null) return;
+      setState(() {
+        _latitude = ctx.latitude;
+        _longitude = ctx.longitude;
+        _locationName = ctx.locationName;
+        _weatherSummary = ctx.weatherSummary;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _captureLocationNow() async {
+    setState(() => _isFetchingLocation = true);
+    try {
+      var hasPerm = await LocationContextService.instance.hasPermission();
+      if (!hasPerm) {
+        hasPerm = await LocationContextService.instance.requestPermission();
+      }
+      if (!hasPerm) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Location permission is needed to attach place & weather.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+      final ctx = await LocationContextService.instance.captureContext(
+        onlyIfEnabled: false,
+        includeWeather: true,
+      );
+      if (!mounted) return;
+      if (ctx == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not determine location right now.'),
+          ),
+        );
+        return;
+      }
+      setState(() {
+        _latitude = ctx.latitude;
+        _longitude = ctx.longitude;
+        _locationName = ctx.locationName;
+        _weatherSummary = ctx.weatherSummary;
+      });
+    } finally {
+      if (mounted) setState(() => _isFetchingLocation = false);
+    }
+  }
+
+  Future<void> _pickReminder() async {
+    final selected = await showMemoryReminderPicker(
+      context,
+      currentReminder: _reminderAt,
+    );
+    if (selected == null || !mounted) return;
+    setState(() {
+      _reminderAt = selected.millisecondsSinceEpoch == 0 ? null : selected;
+    });
   }
 
   @override
   void dispose() {
     _contextController.dispose();
     _titleController.dispose();
+    _aiSummaryController.dispose();
+    _aiOcrController.dispose();
     _pulseController.dispose();
     super.dispose();
   }
 
+  Future<void> _openCropper() async {
+    final cropped = await Navigator.of(context).push<File>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => ImageCropDialog(imageFile: _currentFile),
+      ),
+    );
+    if (cropped == null || !mounted) return;
+    setState(() {
+      _currentFile = cropped;
+      _hasCropped = true;
+      // Clear any previous AI output since the image changed.
+      _aiAnalysis = null;
+      _analysisError = null;
+    });
+  }
+
   Future<void> _autoAnalyze() async {
+    if (_isAnalyzing) return;
     setState(() {
       _isAnalyzing = true;
       _analysisError = null;
@@ -68,16 +178,40 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
 
     try {
       final analysis = await _llmService.analyzeImage(
-        widget.screenshotFile,
+        _currentFile,
         'screenshot',
       );
       if (!mounted) return;
+      if (_llmService.isFallbackAnalysis(analysis)) {
+        setState(() {
+          _aiAnalysis = null;
+          _isAnalyzing = false;
+          _analysisError = _llmService.extractFallbackError(analysis);
+        });
+        _pulseController.stop();
+        return;
+      }
       setState(() {
         _aiAnalysis = analysis;
         _isAnalyzing = false;
-        // Auto-fill title from AI description
-        if (analysis.description.isNotEmpty) {
-          _titleController.text = _compactTitle(analysis.description);
+        final summary = analysis.description.trim();
+        final ocr = analysis.extractedText.trim();
+        _aiSummaryController.text = summary;
+        _aiOcrController.text = ocr;
+        _showAiSummaryField = summary.isNotEmpty;
+        _showAiOcrField = ocr.isNotEmpty;
+        // Prefer user's own note; otherwise use short subject title.
+        if (_titleController.text.trim().isEmpty) {
+          final rawCandidate =
+              analysis.title.isNotEmpty ? analysis.title : analysis.description;
+          final cleaned = MemoryTextUtils.cleanSubjectTitle(
+            rawCandidate,
+            userNote: _contextController.text.trim(),
+            fallback: '',
+          );
+          if (cleaned.isNotEmpty) {
+            _titleController.text = cleaned;
+          }
         }
         // Merge AI tags
         for (final tag in analysis.tags) {
@@ -103,41 +237,71 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
     setState(() => _isSaving = true);
 
     try {
-      final title = InputValidator.sanitizeTitle(_titleController.text);
+      final typedTitle = InputValidator.sanitizeTitle(_titleController.text);
       final userContext = InputValidator.sanitizeContent(_contextController.text);
 
-      // Combine AI description + user context
-      String content = '';
-      if (_aiAnalysis != null) {
-        if (_aiAnalysis!.description.isNotEmpty) {
-          content = _aiAnalysis!.description;
-        }
-        if (_aiAnalysis!.extractedText.isNotEmpty) {
-          content += content.isNotEmpty ? '\n\n---\n\n' : '';
-          content += _aiAnalysis!.extractedText;
-        }
-      }
-      if (userContext.isNotEmpty) {
-        content += content.isNotEmpty ? '\n\n' : '';
-        content += '📝 Context: $userContext';
-      }
+      final resolvedTitle = typedTitle.isNotEmpty
+          ? MemoryTextUtils.cleanSubjectTitle(
+              typedTitle,
+              fallback: 'Auto-captured Screenshot',
+            )
+          : MemoryTextUtils.cleanSubjectTitle(
+              _aiAnalysis?.title.isNotEmpty == true
+                  ? _aiAnalysis!.title
+                  : (_aiAnalysis?.description ?? ''),
+              userNote: userContext,
+              fallback: 'Auto-captured Screenshot',
+            );
+
+      // Keep only the user's own context in `content`; AI summary and OCR live in `aiAnalysis`.
+      final content = userContext;
+
+      final cleanedAnalysis = _aiAnalysis == null
+          ? null
+          : AIAnalysis(
+              title: resolvedTitle,
+              description: MemoryTextUtils.cleanDescription(
+                _showAiSummaryField
+                    ? _aiSummaryController.text.trim()
+                    : _aiAnalysis!.description,
+                title: resolvedTitle,
+              ),
+              extractedText: _showAiOcrField
+                  ? _aiOcrController.text.trim()
+                  : _aiAnalysis!.extractedText,
+              extractedUrls: _aiAnalysis!.extractedUrls,
+              tags: _aiAnalysis!.tags,
+            );
 
       final memory = Memory(
         id: const Uuid().v4(),
         type: MemoryType.screenshot,
-        title: title.isNotEmpty ? title : 'Auto-captured Screenshot',
+        title: resolvedTitle,
         content: content,
-        mediaPath: widget.screenshotFile.path,
-        aiAnalysis: _aiAnalysis,
+        mediaPath: _currentFile.path,
+        aiAnalysis: cleanedAnalysis,
         tags: _tags
             .map(InputValidator.sanitizeTag)
             .where((t) => t.isNotEmpty)
             .toSet()
             .toList(),
         createdAt: DateTime.now(),
+        latitude: _latitude,
+        longitude: _longitude,
+        locationName: _locationName,
+        weatherSummary: _weatherSummary,
+        reminderAt: _reminderAt,
       );
 
       await _dbHelper.insertMemory(memory);
+      if (memory.reminderAt != null) {
+        await ReminderService.instance.scheduleReminder(
+          memoryId: memory.id,
+          title: memory.title,
+          reminderAt: memory.reminderAt!,
+        );
+      }
+      unawaited(HomeWidgetService.instance.refreshWidget());
       widget.onMemoryAdded();
 
       if (mounted) {
@@ -154,25 +318,21 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
     }
   }
 
-  String _compactTitle(String text) {
-    final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (clean.length <= 60) return clean;
-    return '${clean.substring(0, 57).trim()}...';
-  }
-
   @override
   Widget build(BuildContext ctx) {
-    final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
+    final media = MediaQuery.of(ctx);
+    final keyboardInset = media.viewInsets.bottom;
+    final navBarInset = keyboardInset > 0 ? 0.0 : media.padding.bottom;
 
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
+      padding: EdgeInsets.only(bottom: keyboardInset),
       child: ClipRRect(
         borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
           child: Container(
             constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(ctx).size.height * 0.88,
+              maxHeight: media.size.height * 0.88,
             ),
             decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.95),
@@ -198,7 +358,7 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
                 _buildHeader(),
                 Expanded(
                   child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                    padding: EdgeInsets.fromLTRB(24, 0, 24, 24 + navBarInset),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -209,6 +369,25 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
                         _buildTitleField(),
                         const SizedBox(height: 16),
                         _buildContextField(),
+                        const SizedBox(height: 12),
+                        MemoryContextChips(
+                          latitude: _latitude,
+                          longitude: _longitude,
+                          locationName: _locationName,
+                          weatherSummary: _weatherSummary,
+                          reminderAt: _reminderAt,
+                          isFetchingLocation: _isFetchingLocation,
+                          onAddLocation: _captureLocationNow,
+                          onClearLocation: () => setState(() {
+                            _latitude = null;
+                            _longitude = null;
+                            _locationName = null;
+                            _weatherSummary = null;
+                          }),
+                          onPickReminder: _pickReminder,
+                          onClearReminder: () =>
+                              setState(() => _reminderAt = null),
+                        ),
                         const SizedBox(height: 12),
                         _buildTagChips(),
                         const SizedBox(height: 24),
@@ -275,12 +454,20 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
                 Icon(Icons.screenshot_monitor_rounded,
                     size: 14, color: AppTheme.warning),
                 const SizedBox(width: 6),
-                Text(
-                  'Auto-captured · AI analyzing',
-                  style: AppTheme.labelCaps.copyWith(
-                    color: AppTheme.warning,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
+                Flexible(
+                  child: Text(
+                    _isAnalyzing
+                        ? 'Analyzing screenshot...'
+                        : (_hasCropped
+                            ? 'Cropped · Tap Analyze for AI'
+                            : 'Review or crop before AI'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.labelCaps.copyWith(
+                      color: AppTheme.warning,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ],
@@ -292,30 +479,72 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
   }
 
   Widget _buildScreenshotPreview() {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: Container(
-        constraints: const BoxConstraints(maxHeight: 240),
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: AppTheme.surfaceContainerLow,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ClipRRect(
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: AppTheme.outlineVariant.withValues(alpha: 0.3),
-          ),
-        ),
-        child: Image.file(
-          widget.screenshotFile,
-          fit: BoxFit.contain,
-          errorBuilder: (_, __, ___) => const Center(
-            child: Padding(
-              padding: EdgeInsets.all(32),
-              child: Icon(Icons.broken_image_rounded,
-                  size: 48, color: AppTheme.outline),
+          child: Container(
+            constraints: const BoxConstraints(maxHeight: 240),
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: AppTheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: AppTheme.outlineVariant.withValues(alpha: 0.3),
+              ),
+            ),
+            child: Image.file(
+              _currentFile,
+              key: ValueKey(_currentFile.path),
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) => const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Icon(Icons.broken_image_rounded,
+                      size: 48, color: AppTheme.outline),
+                ),
+              ),
             ),
           ),
         ),
-      ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: (_isAnalyzing || _isSaving) ? null : _openCropper,
+                icon: const Icon(Icons.crop_rounded, size: 18),
+                label: Text(_hasCropped ? 'Crop again' : 'Crop'),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: (_isAnalyzing || _isSaving) ? null : _autoAnalyze,
+                icon: const Icon(Icons.auto_awesome, size: 18),
+                label: Text(
+                  _aiAnalysis == null ? 'Analyze with AI' : 'Re-analyze',
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.secondary,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -406,52 +635,116 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
               children: [
                 Icon(Icons.auto_awesome, size: 18, color: AppTheme.success),
                 const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'AI Analysis Complete',
+                    style: AppTheme.labelCaps.copyWith(
+                      color: AppTheme.success,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const Icon(
+                  Icons.edit_outlined,
+                  size: 14,
+                  color: AppTheme.outline,
+                ),
+                const SizedBox(width: 4),
                 Text(
-                  'AI Analysis Complete',
-                  style: AppTheme.labelCaps.copyWith(
-                    color: AppTheme.success,
-                    fontWeight: FontWeight.w700,
+                  'Editable',
+                  style: AppTheme.bodyMd.copyWith(
+                    fontSize: 11.5,
+                    color: AppTheme.outline,
                   ),
                 ),
               ],
             ),
-            if (_aiAnalysis!.description.isNotEmpty) ...[
+            if (_showAiSummaryField) ...[
               const SizedBox(height: 10),
               Text(
-                _aiAnalysis!.description,
-                style: AppTheme.bodyMd.copyWith(
+                'AI summary',
+                style: AppTheme.labelCaps.copyWith(
                   color: AppTheme.onSurfaceVariant,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
                 ),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _aiSummaryController,
+                minLines: 2,
+                maxLines: 5,
+                style: AppTheme.bodyMd.copyWith(
+                  color: AppTheme.onSurface,
+                  height: 1.45,
+                ),
+                decoration: InputDecoration(
+                  hintText: 'Edit AI summary…',
+                  hintStyle: AppTheme.bodyMd.copyWith(color: AppTheme.outline),
+                  filled: true,
+                  fillColor: AppTheme.surfaceContainerLowest,
+                  contentPadding: const EdgeInsets.all(12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(
+                      color: AppTheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(
+                      color: AppTheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: const BorderSide(color: AppTheme.secondary),
+                  ),
+                ),
               ),
             ],
-            if (_aiAnalysis!.extractedText.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(8),
+            if (_showAiOcrField) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Text in image',
+                style: AppTheme.labelCaps.copyWith(
+                  color: AppTheme.onSurfaceVariant,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(Icons.text_snippet_rounded,
-                        size: 16, color: AppTheme.outline),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _aiAnalysis!.extractedText,
-                        style: AppTheme.bodyMd.copyWith(
-                          fontSize: 13,
-                          color: AppTheme.onSurfaceVariant,
-                        ),
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+              ),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _aiOcrController,
+                minLines: 3,
+                maxLines: 8,
+                style: AppTheme.bodyMd.copyWith(
+                  fontSize: 13.5,
+                  height: 1.45,
+                  color: AppTheme.onSurface,
+                ),
+                decoration: InputDecoration(
+                  hintText: 'Edit extracted text…',
+                  hintStyle: AppTheme.bodyMd.copyWith(color: AppTheme.outline),
+                  filled: true,
+                  fillColor: AppTheme.surfaceContainerLowest,
+                  contentPadding: const EdgeInsets.all(12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(
+                      color: AppTheme.outlineVariant.withValues(alpha: 0.6),
                     ),
-                  ],
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(
+                      color: AppTheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: const BorderSide(color: AppTheme.secondary),
+                  ),
                 ),
               ),
             ],
@@ -584,7 +877,7 @@ class _ScreenshotReviewSheetState extends State<ScreenshotReviewSheet>
                         strokeWidth: 2, color: Colors.white),
                   )
                 : const Icon(Icons.save_rounded, size: 20),
-            label: Text(_isSaving ? 'Saving...' : 'Save to Memory Box'),
+            label: Text(_isSaving ? 'Saving...' : 'Save'),
             style: ElevatedButton.styleFrom(
               backgroundColor: AppTheme.primary,
               foregroundColor: Colors.white,

@@ -1,10 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import '../models/memory.dart';
 import '../database/db_helper.dart';
+import '../utils/memory_text_utils.dart';
 import '../utils/rate_limiter.dart';
+import 'vector_rag_service.dart';
 
 class LLMService {
   static final LLMService _instance = LLMService._internal();
@@ -40,19 +44,22 @@ class LLMService {
     final customEndpoint = settings['api_endpoint'] ?? '';
     final modelName = settings['model_name'] ?? '';
 
-    final imageBytes = await imageFile.readAsBytes();
-    final base64Image = base64Encode(imageBytes);
-    final mimeType = _getMimeType(imageFile.path);
+    final prepared = await _prepareImageForVision(imageFile);
+    final base64Image = prepared.base64Data;
+    final mimeType = prepared.mimeType;
+    debugPrint(
+      'LLMService.analyzeImage: provider=$provider model=$modelName mime=$mimeType bytes=${prepared.byteCount}',
+    );
 
     final prompt =
         '''
-    Analyze this uploaded ${type == 'screenshot' ? 'screenshot' : 'photo'} from my personal memory box. 
-    Provide your analysis in raw JSON format matching this schema exactly. 
+    Analyze this uploaded ${type == 'screenshot' ? 'screenshot' : 'photo'} from my personal memory box.
+    Provide your analysis in raw JSON format matching this schema exactly.
     Do not wrap the JSON in ```json or any other formatting, just return raw valid JSON.
     {
-      "title": "A short, descriptive, specific title for this memory (max 6 words)",
-      "description": "A clear, concise, detailed description of what is in this image and what it represents",
-      "extracted_text": "All readable text, code, or key text snippets visible in the image",
+      "title": "A short 2 to 5 word subject title (never start with 'An image shows', 'This image', 'A screenshot of', or 'Photo of')",
+      "description": "1 concise sentence explaining the subject or takeaway without repeating the title or starting with 'An image shows'",
+      "extracted_text": "Extract ONLY the meaningful content text (quote, caption, article, heading, document, message body, or diagram labels) as clean Markdown. Start with '# Title' only if a real content heading is visible, put any real source domain (e.g. 'infoq.com') on its own standalone line under the title, keep short paragraphs separated by blank lines, and format real lists/labels as '- item'. STRICTLY IGNORE and EXCLUDE all phone and app UI chrome: status bar (time, battery %, Wi-Fi/LTE/signal icons), navigation bar buttons, social-media engagement counters (like '222K', '7,173', '160K', '13.5K'), action buttons ('Follow', 'Following', 'Subscribe', 'Like', 'Comment', 'Share', 'Save', 'Remix', 'Reply', 'More', '... more', 'Not interested', 'Interested', 'Add comment...'), music/audio ticker lines (e.g. '♪ ...' or truncated song titles), video timestamps/controls, and creator handles attached to Follow buttons or counters. NEVER glue separate UI items together with '•'. Preserve the actual content words verbatim without paraphrasing or cutting body text with '...'. If there is no meaningful content text, return an empty string.",
       "extracted_urls": ["Any URLs or website addresses visible in the image"],
       "tags": ["3 to 5 relevant tags, lowercase, e.g., 'ideas', 'tech', 'receipt', 'design', 'inspiration'"]
     }
@@ -85,6 +92,38 @@ class LLMService {
           apiKey,
           modelName,
         );
+      case 'openrouter':
+        return await _analyzeImageOpenRouter(
+          base64Image,
+          mimeType,
+          prompt,
+          apiKey,
+          customEndpoint,
+          modelName,
+        );
+      case 'grok':
+      case 'xai':
+        return await _analyzeImageGrok(
+          base64Image,
+          mimeType,
+          prompt,
+          apiKey,
+          customEndpoint,
+          modelName,
+        );
+      case 'groq':
+      case 'deepseek':
+        final fallback = await _tryCrossProviderVisionFallback(
+          base64Image,
+          mimeType,
+          prompt,
+          excludeProvider: provider,
+        );
+        if (fallback != null) return fallback;
+        final label = provider == 'groq' ? 'Groq' : 'DeepSeek';
+        return _generateFallbackAnalysis(
+          '$label does not support vision analysis. Configure a vision-capable provider (e.g., Google Gemini, OpenRouter, xAI Grok, or OpenAI) in Settings for automatic image analysis.',
+        );
       case 'gemini':
         return await _analyzeImageGemini(
           base64Image,
@@ -92,8 +131,10 @@ class LLMService {
           prompt,
           apiKey,
           modelName,
+          endpoint: customEndpoint,
         );
       case 'claude':
+      case 'anthropic':
         return await _analyzeImageClaude(
           base64Image,
           mimeType,
@@ -102,6 +143,7 @@ class LLMService {
           modelName,
         );
       case 'local':
+      case 'ollama':
       default:
         return await _analyzeImageLocal(
           imageFile,
@@ -113,67 +155,124 @@ class LLMService {
   }
 
   // --- CHAT ASSISTANT API ---
-  Future<String> chatWithMemory(String query, List<Memory> memories) async {
-    await _checkRateLimit('chat');
-    final settings = await _getSettings();
-    final provider = settings['provider'] ?? 'github';
-    final apiKey = settings['api_key'] ?? '';
-    final customEndpoint = settings['api_endpoint'] ?? '';
-    final modelName = settings['model_name'] ?? '';
+  @visibleForTesting
+  static String buildRecallContextPrompt(
+    String query,
+    List<Memory> memories, {
+    DateTime? now,
+  }) {
+    final currentTime = now ?? DateTime.now();
+    final todayStart =
+        DateTime(currentTime.year, currentTime.month, currentTime.day);
+    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+    final nowFormat = DateFormat('EEEE, MMM d, yyyy \'at\' h:mm a');
+    final dateOnlyFormat = DateFormat('MMM d, yyyy');
+    final dateTimeFormat = DateFormat('EEEE, MMM d, yyyy \'at\' h:mm a');
 
-    // Format memories context cleanly with human-readable dates and sanitized titles
-    final dateFormat = DateFormat('MMM d, yyyy');
-    final memoriesContext = memories
-        .map((m) {
-          // Clean title if it contains technical error string
-          var title = m.title.trim();
-          if (title.isEmpty ||
-              title.startsWith('Image saved.') ||
-              title.startsWith('Untitled')) {
-            if (m.content.isNotEmpty) {
-              final firstLine = m.content.split('\n').first.trim();
-              title = firstLine.length > 40
-                  ? '${firstLine.substring(0, 40)}...'
-                  : firstLine;
-            } else {
-              final typeName = m.type.name[0].toUpperCase() + m.type.name.substring(1);
-              title = '$typeName (${dateFormat.format(m.createdAt)})';
-            }
-          }
+    String relativeDayLabel(DateTime dt) {
+      final day = DateTime(dt.year, dt.month, dt.day);
+      final diffDays = todayStart.difference(day).inDays;
+      if (diffDays == 0) return 'TODAY';
+      if (diffDays == 1) return 'YESTERDAY';
+      if (diffDays > 1 && diffDays <= 30) return '$diffDays days ago';
+      if (diffDays < 0) {
+        final future = -diffDays;
+        return future == 1 ? 'TOMORROW' : 'in $future days';
+      }
+      return '';
+    }
 
-          final formattedDate = dateFormat.format(m.createdAt);
-          var desc =
-              'Type: ${m.type.name}\nTitle: $title\nDate: $formattedDate\n';
-          if (m.type == MemoryType.photo || m.type == MemoryType.screenshot) {
-            final photoCount = m.mediaPaths.length;
-            if (photoCount > 1) {
-              desc += 'Photos: $photoCount photos attached\n';
-            } else if (photoCount == 1) {
-              desc += 'Photos: 1 photo attached\n';
-            }
-          }
-          if (m.content.isNotEmpty) desc += 'Content: ${m.content}\n';
-          if (m.tags.isNotEmpty) desc += 'Tags: ${m.tags.join(', ')}\n';
-          if (m.aiAnalysis != null &&
-              !m.aiAnalysis!.description.startsWith('Image saved. AI vision analysis encountered an error')) {
-            desc += 'AI Description: ${m.aiAnalysis!.description}\n';
-            if (m.aiAnalysis!.extractedText.isNotEmpty) {
-              desc += 'Extracted Text: ${m.aiAnalysis!.extractedText}\n';
-            }
-            if (m.aiAnalysis!.extractedUrls.isNotEmpty) {
-              desc +=
-                  'Extracted URLs: ${m.aiAnalysis!.extractedUrls.join(', ')}\n';
-            }
-          }
-          return desc;
-        })
-        .join('\n---\n');
+    final memoriesContext = memories.map((m) {
+      // Clean title if it contains technical error string
+      var title = m.title.trim();
+      if (title.isEmpty ||
+          title.startsWith('Image saved.') ||
+          title.startsWith('Untitled')) {
+        if (m.content.isNotEmpty) {
+          final firstLine = m.content.split('\n').first.trim();
+          title = firstLine.length > 40
+              ? '${firstLine.substring(0, 40)}...'
+              : firstLine;
+        } else {
+          final typeName =
+              m.type.name[0].toUpperCase() + m.type.name.substring(1);
+          title = '$typeName (${dateOnlyFormat.format(m.createdAt)})';
+        }
+      }
 
-    final systemPrompt =
-        '''
+      final rel = relativeDayLabel(m.createdAt);
+      final formattedDateTime = dateTimeFormat.format(m.createdAt);
+      final dateLine =
+          rel.isNotEmpty ? '$formattedDateTime ($rel)' : formattedDateTime;
+
+      var desc = 'Type: ${m.type.name}\nTitle: $title\nDate: $dateLine\n';
+      if (m.type == MemoryType.photo || m.type == MemoryType.screenshot) {
+        final photoCount = m.mediaPaths.length;
+        if (photoCount > 1) {
+          desc += 'Photos: $photoCount photos attached\n';
+        } else if (photoCount == 1) {
+          desc += 'Photos: 1 photo attached\n';
+        }
+      }
+      if (m.content.isNotEmpty) desc += 'Content: ${m.content}\n';
+      if (m.tags.isNotEmpty) desc += 'Tags: ${m.tags.join(', ')}\n';
+      final hasPlace =
+          m.locationName != null && m.locationName!.trim().isNotEmpty;
+      final hasCoords = m.latitude != null && m.longitude != null;
+      if (hasPlace) {
+        desc += 'Location: ${m.locationName!.trim()}';
+        if (hasCoords) {
+          desc +=
+              ' (${m.latitude!.toStringAsFixed(4)}, ${m.longitude!.toStringAsFixed(4)})';
+        }
+        desc += '\n';
+      } else if (hasCoords) {
+        desc +=
+            'Location coordinates: ${m.latitude!.toStringAsFixed(4)}, ${m.longitude!.toStringAsFixed(4)}\n';
+      }
+      if (m.weatherSummary != null && m.weatherSummary!.trim().isNotEmpty) {
+        desc += 'Weather: ${m.weatherSummary!.trim()}\n';
+      }
+      if (m.reminderAt != null) {
+        final remRel = relativeDayLabel(m.reminderAt!);
+        final remText = dateTimeFormat.format(m.reminderAt!);
+        desc += 'Reminder: ${remRel.isNotEmpty ? '$remText ($remRel)' : remText}\n';
+      }
+      if (m.aiAnalysis != null &&
+          !m.aiAnalysis!.description.startsWith(
+              'Image saved. AI vision analysis encountered an error')) {
+        desc += 'AI Description: ${m.aiAnalysis!.description}\n';
+        if (m.aiAnalysis!.summary.isNotEmpty) {
+          desc += 'Summary: ${m.aiAnalysis!.summary}\n';
+        }
+        if (m.aiAnalysis!.keyPoints.isNotEmpty) {
+          desc += 'Key Points: ${m.aiAnalysis!.keyPoints.join('; ')}\n';
+        }
+        if (m.aiAnalysis!.actionItems.isNotEmpty) {
+          desc += 'Action Items: ${m.aiAnalysis!.actionItems.join('; ')}\n';
+        }
+        if (m.aiAnalysis!.extractedText.isNotEmpty) {
+          desc += 'Extracted Text: ${m.aiAnalysis!.extractedText}\n';
+        }
+        if (m.aiAnalysis!.extractedUrls.isNotEmpty) {
+          desc +=
+              'Extracted URLs: ${m.aiAnalysis!.extractedUrls.join(', ')}\n';
+        }
+      }
+      return desc;
+    }).join('\n---\n');
+
+    return '''
     You are my Memory Box Personal Assistant, a smart, warm, cognitive second brain. 
     Your role is to help me effortlessly find, recall, and understand my saved memories (notes, voice notes, photos, screenshots, and links).
     Be conversational, concise, friendly, and accurate.
+
+    ---
+    CURRENT LOCAL DATE & TIME:
+    - Now: ${nowFormat.format(currentTime)}
+    - Today is: ${dateOnlyFormat.format(todayStart)}
+    - Yesterday was: ${dateOnlyFormat.format(yesterdayStart)}
+    - Total memories provided: ${memories.length}
 
     ---
     CRITICAL INSTRUCTIONS FOR CITATIONS & RELEVANCE:
@@ -187,7 +286,7 @@ class LLMService {
        - When citing a truly relevant memory, format the title in bold with its type and date naturally:
          e.g., "...found in your photo **Impact Protectors** (Photo, May 22, 2026)."
          e.g., "...according to your note **Meeting Summary** (Note, Aug 24, 2026)."
-       - NEVER output raw ISO timestamps (like 2026-08-24T21:52:44). Use human dates like "Aug 24, 2026" or "Today".
+       - NEVER output raw ISO timestamps (like 2026-08-24T21:52:44). Use human dates/times like "Aug 24, 2026 at 9:52 PM" or "Today at 12:05 AM".
        - NEVER use all-caps robotic labels like (PHOTO, 2026-08-24...).
        - Do NOT put square brackets around memory titles (do not write [Title](...)).
     4. Multi-Photo Memories & Visual Presentation:
@@ -198,7 +297,12 @@ class LLMService {
        - Use clean bullet points or numbered lists when presenting multiple items.
        - Highlight key names, amounts, codes, and keywords in **bold**.
        - Format web links as `[Website Name](https://...)`.
-    6. Handle Unmatched Queries:
+    6. Date, Time, Location, Weather & Reminder Queries:
+       - Always use the CURRENT LOCAL DATE & TIME above plus each memory's `Date:` field (which includes weekday, time, and relative labels like TODAY / YESTERDAY) to answer questions like "what did I save today?", "yesterday", "last night", "this week", "last month", or "when did I save X?".
+       - Always match location and place queries (e.g., city, neighborhood, "in Mumbai", "where did I save X?") against each memory's `Location:` / `Location coordinates:` metadata field, even if the place name does not appear in the title or content.
+       - Always match weather queries against `Weather:` and reminder/follow-up queries against `Reminder:`.
+       - Include the saved location/weather/time when helpful for temporal or location questions.
+    7. Handle Unmatched Queries:
        - If no memory is found, respond concisely: e.g. "I couldn't find any memories about **[query]** in your memory box. Try searching for a different keyword or checking your recent notes."
        - Keep it short and do NOT cite or reference any unrelated memories.
 
@@ -208,6 +312,25 @@ class LLMService {
 
     Using only these memories as your source of truth, answer the query: "$query".
     ''';
+  }
+
+  Future<String> chatWithMemory(String query, List<Memory> memories) async {
+    await _checkRateLimit('chat');
+    final settings = await _getSettings();
+    final provider = settings['provider'] ?? 'github';
+    final apiKey = settings['api_key'] ?? '';
+    final customEndpoint = settings['api_endpoint'] ?? '';
+    final modelName = settings['model_name'] ?? '';
+
+    final retrieved = await VectorRagService.instance.retrieveTopK(
+      query,
+      memories,
+      topK: 15,
+      provider: provider,
+      apiKey: apiKey,
+      endpoint: customEndpoint,
+    );
+    final systemPrompt = buildRecallContextPrompt(query, retrieved);
 
     switch (provider) {
       case 'github':
@@ -223,37 +346,90 @@ class LLMService {
           systemPrompt,
           query,
           apiKey,
-          'https://api.openai.com/v1',
-          modelName,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.openai.com/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'gpt-4.1-mini',
+        );
+      case 'groq':
+        return await _chatOpenAIStyle(
+          systemPrompt,
+          query,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.groq.com/openai/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'openai/gpt-oss-120b',
+        );
+      case 'openrouter':
+        return await _chatOpenAIStyle(
+          systemPrompt,
+          query,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://openrouter.ai/api/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'openrouter/free',
+          extraHeaders: _openRouterHeaders,
+        );
+      case 'grok':
+      case 'xai':
+        return await _chatOpenAIStyle(
+          systemPrompt,
+          query,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.x.ai/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'grok-3',
+        );
+      case 'deepseek':
+        return await _chatOpenAIStyle(
+          systemPrompt,
+          query,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.deepseek.com/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'deepseek-chat',
         );
       case 'gemini':
         return await _chatGemini(systemPrompt, query, apiKey, modelName);
       case 'claude':
+      case 'anthropic':
         return await _chatClaude(systemPrompt, query, apiKey, modelName);
       case 'huggingface':
         return await _chatOpenAIStyle(
           systemPrompt,
           query,
           apiKey,
-          customEndpoint.isNotEmpty
-              ? customEndpoint
-              : 'https://router.huggingface.co/v1',
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://router.huggingface.co/v1',
+          ),
           modelName.isNotEmpty
               ? modelName
               : 'meta-llama/Llama-3.3-70B-Instruct',
         );
       case 'local':
+      case 'ollama':
       default:
         // Local Ollama running OpenAI-compatible chat completion
-        final localBaseUrl = customEndpoint.isNotEmpty
-            ? customEndpoint
-            : 'http://localhost:11434';
         return await _chatOpenAIStyle(
           systemPrompt,
           query,
           '',
-          '$localBaseUrl/v1',
-          modelName.isNotEmpty ? modelName : 'gemma:2b',
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'http://localhost:11434',
+            ensureV1: true,
+          ),
+          modelName.isNotEmpty ? modelName : 'qwen2.5:14b',
         );
     }
   }
@@ -292,49 +468,123 @@ Rules:
         ? 'Title: $title\n\nNote content:\n$text'
         : 'Note content:\n$text';
 
-    String rawResponse;
-    switch (provider) {
-      case 'github':
-        rawResponse = await _chatOpenAIStyle(
-          systemPrompt, userQuery, apiKey, customEndpoint, modelName,
-        );
-        break;
-      case 'openai':
-        rawResponse = await _chatOpenAIStyle(
-          systemPrompt, userQuery, apiKey, 'https://api.openai.com/v1', modelName,
-        );
-        break;
-      case 'gemini':
-        rawResponse = await _chatGemini(systemPrompt, userQuery, apiKey, modelName);
-        break;
-      case 'claude':
-        rawResponse = await _chatClaude(systemPrompt, userQuery, apiKey, modelName);
-        break;
-      case 'huggingface':
-        rawResponse = await _chatOpenAIStyle(
-          systemPrompt,
-          userQuery,
-          apiKey,
-          customEndpoint.isNotEmpty
-              ? customEndpoint
-              : 'https://router.huggingface.co/v1',
-          modelName.isNotEmpty
-              ? modelName
-              : 'meta-llama/Llama-3.3-70B-Instruct',
-        );
-        break;
-      case 'local':
-      default:
-        final localBaseUrl = customEndpoint.isNotEmpty
-            ? customEndpoint
-            : 'http://localhost:11434';
-        rawResponse = await _chatOpenAIStyle(
-          systemPrompt, userQuery, '', '$localBaseUrl/v1',
-          modelName.isNotEmpty ? modelName : 'gemma:2b',
-        );
-    }
+    final rawResponse = await _runTextCompletion(
+      systemPrompt: systemPrompt,
+      userQuery: userQuery,
+      provider: provider,
+      apiKey: apiKey,
+      customEndpoint: customEndpoint,
+      modelName: modelName,
+    );
 
-    // Parse JSON from response, stripping any markdown fences
+    final cleaned = _stripJsonFences(rawResponse);
+
+    try {
+      final map = json.decode(cleaned) as Map<String, dynamic>;
+      return AIAnalysis(
+        title: (map['title'] ?? '').toString(),
+        description: (map['description'] ?? map['title'] ?? '').toString(),
+        extractedText: (map['extracted_text'] ?? '').toString(),
+        extractedUrls: List<String>.from(map['extracted_urls'] ?? []),
+        tags: List<String>.from(map['tags'] ?? []),
+      );
+    } catch (e) {
+      return AIAnalysis(
+        description: rawResponse.length > 200
+            ? '${rawResponse.substring(0, 200)}...'
+            : rawResponse,
+        extractedText: '',
+        extractedUrls: [],
+        tags: [],
+      );
+    }
+  }
+
+  // --- VOICE NOTE SMART STRUCTURING ---
+  Future<AIAnalysis> structureVoiceTranscript(
+    String transcript, {
+    String? title,
+  }) async {
+    await _checkRateLimit('voice_structure');
+    final settings = await _getSettings();
+    final provider = settings['provider'] ?? 'github';
+    final apiKey = settings['api_key'] ?? '';
+    final customEndpoint = settings['api_endpoint'] ?? '';
+    final modelName = settings['model_name'] ?? '';
+
+    final systemPrompt = '''
+You structure raw voice note transcripts for a personal memory app.
+Return ONLY valid raw JSON (no markdown fences) matching this schema exactly:
+{
+  "title": "Short subject title (max 6 words)",
+  "summary": "One clear sentence summarizing the voice note",
+  "key_points": ["Up to 5 concise bullet points"],
+  "action_items": ["Specific follow-up tasks or todos mentioned, or empty array"],
+  "tags": ["3 to 5 lowercase tags"]
+}
+
+Rules:
+- Keep summary to 1 crisp sentence.
+- Only include real action items explicitly mentioned in the transcript.
+- Return ONLY raw JSON with no commentary.
+''';
+
+    final userQuery = title != null && title.trim().isNotEmpty
+        ? 'Title: $title\n\nVoice transcript:\n$transcript'
+        : 'Voice transcript:\n$transcript';
+
+    final rawResponse = await _runTextCompletion(
+      systemPrompt: systemPrompt,
+      userQuery: userQuery,
+      provider: provider,
+      apiKey: apiKey,
+      customEndpoint: customEndpoint,
+      modelName: modelName,
+    );
+
+    final cleaned = _stripJsonFences(rawResponse);
+    try {
+      final map = json.decode(cleaned) as Map<String, dynamic>;
+      final summary = (map['summary'] ?? '').toString().trim();
+      final keyPoints = List<String>.from(map['key_points'] ?? [])
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final actionItems = List<String>.from(map['action_items'] ?? [])
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      final tags = List<String>.from(map['tags'] ?? [])
+          .map((e) => e.trim().toLowerCase())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      return AIAnalysis(
+        title: (map['title'] ?? '').toString().trim(),
+        description: summary.isNotEmpty
+            ? summary
+            : (keyPoints.isNotEmpty ? keyPoints.first : transcript.trim()),
+        extractedText: transcript.trim(),
+        extractedUrls: const [],
+        tags: tags,
+        summary: summary,
+        keyPoints: keyPoints,
+        actionItems: actionItems,
+      );
+    } catch (_) {
+      final fallbackSummary = rawResponse.trim().length > 200
+          ? '${rawResponse.trim().substring(0, 200)}...'
+          : rawResponse.trim();
+      return AIAnalysis(
+        description: fallbackSummary,
+        extractedText: transcript.trim(),
+        extractedUrls: const [],
+        tags: const [],
+        summary: fallbackSummary,
+      );
+    }
+  }
+
+  String _stripJsonFences(String rawResponse) {
     var cleaned = rawResponse.trim();
     if (cleaned.startsWith('```json')) {
       cleaned = cleaned.substring(7);
@@ -344,26 +594,115 @@ Rules:
     if (cleaned.endsWith('```')) {
       cleaned = cleaned.substring(0, cleaned.length - 3);
     }
-    cleaned = cleaned.trim();
+    return cleaned.trim();
+  }
 
-    try {
-      final map = json.decode(cleaned) as Map<String, dynamic>;
-      return AIAnalysis(
-        description: map['description'] ?? map['title'] ?? '',
-        extractedText: map['extracted_text'] ?? '',
-        extractedUrls: List<String>.from(map['extracted_urls'] ?? []),
-        tags: List<String>.from(map['tags'] ?? []),
-      );
-    } catch (e) {
-      // If JSON parsing fails, return a basic analysis from raw text
-      return AIAnalysis(
-        description: rawResponse.length > 200
-            ? '${rawResponse.substring(0, 200)}...'
-            : rawResponse,
-        extractedText: '',
-        extractedUrls: [],
-        tags: [],
-      );
+  Future<String> _runTextCompletion({
+    required String systemPrompt,
+    required String userQuery,
+    required String provider,
+    required String apiKey,
+    required String customEndpoint,
+    required String modelName,
+  }) async {
+    switch (provider) {
+      case 'github':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          customEndpoint,
+          modelName,
+        );
+      case 'openai':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.openai.com/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'gpt-4.1-mini',
+        );
+      case 'groq':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.groq.com/openai/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'openai/gpt-oss-120b',
+        );
+      case 'openrouter':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://openrouter.ai/api/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'openrouter/free',
+          extraHeaders: _openRouterHeaders,
+        );
+      case 'grok':
+      case 'xai':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.x.ai/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'grok-3',
+        );
+      case 'deepseek':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://api.deepseek.com/v1',
+          ),
+          modelName.isNotEmpty ? modelName : 'deepseek-chat',
+        );
+      case 'gemini':
+        return _chatGemini(systemPrompt, userQuery, apiKey, modelName);
+      case 'claude':
+      case 'anthropic':
+        return _chatClaude(systemPrompt, userQuery, apiKey, modelName);
+      case 'huggingface':
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          apiKey,
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'https://router.huggingface.co/v1',
+          ),
+          modelName.isNotEmpty
+              ? modelName
+              : 'meta-llama/Llama-3.3-70B-Instruct',
+        );
+      case 'local':
+      case 'ollama':
+      default:
+        return _chatOpenAIStyle(
+          systemPrompt,
+          userQuery,
+          '',
+          _normalizeOpenAIBaseUrl(
+            customEndpoint,
+            fallback: 'http://localhost:11434',
+            ensureV1: true,
+          ),
+          modelName.isNotEmpty ? modelName : 'qwen2.5:14b',
+        );
     }
   }
 
@@ -425,7 +764,7 @@ Rules:
       return await _transcribeAudioGemini(
         audioFile,
         geminiConfig['api_key']!,
-        geminiConfig['model_name'] ?? 'gemini-1.5-flash',
+        geminiConfig['model_name'] ?? 'gemini-3.5-flash-lite',
       );
     }
 
@@ -490,7 +829,7 @@ Rules:
     String apiKey,
     String model,
   ) async {
-    final activeModel = model.isNotEmpty ? model : 'gemini-1.5-flash';
+    final activeModel = model.isNotEmpty ? model : 'gemini-3.5-flash-lite';
     final url = Uri.parse(
       'https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent?key=$apiKey',
     );
@@ -731,38 +1070,14 @@ Rules:
       }
     }
 
-    // Try cross-provider fallback (e.g. Gemini, GitHub, OpenAI) if configured
-    final dbHelper = DBHelper();
-    final geminiConfig = await dbHelper.getProviderConfig('gemini');
-    if (geminiConfig != null &&
-        geminiConfig['api_key'] != null &&
-        geminiConfig['api_key']!.isNotEmpty) {
-      try {
-        return await _analyzeImageGemini(
-          base64Image,
-          mimeType,
-          prompt,
-          geminiConfig['api_key']!,
-          geminiConfig['model_name'] ?? 'gemini-1.5-flash',
-        );
-      } catch (_) {}
-    }
-
-    final githubConfig = await dbHelper.getProviderConfig('github');
-    if (githubConfig != null &&
-        githubConfig['api_key'] != null &&
-        githubConfig['api_key']!.isNotEmpty) {
-      try {
-        return await _analyzeImageGitHub(
-          base64Image,
-          mimeType,
-          prompt,
-          githubConfig['api_key']!,
-          githubConfig['api_endpoint'] ?? '',
-          'openai/gpt-4o-mini',
-        );
-      } catch (_) {}
-    }
+    // Try cross-provider fallback (e.g. Gemini, OpenRouter, Grok, GitHub, OpenAI) if configured
+    final fallback = await _tryCrossProviderVisionFallback(
+      base64Image,
+      mimeType,
+      prompt,
+      excludeProvider: 'huggingface',
+    );
+    if (fallback != null) return fallback;
 
     return _generateFallbackAnalysis(
       lastError ?? 'Hugging Face vision analysis failed.',
@@ -830,6 +1145,60 @@ Rules:
     }
   }
 
+  // --- OPENAI-COMPATIBLE VISION HELPER ---
+  Future<AIAnalysis> _analyzeImageOpenAIStyle({
+    required String base64Image,
+    required String mimeType,
+    required String prompt,
+    required String apiKey,
+    required String baseUrl,
+    required String model,
+    required String providerLabel,
+    Map<String, String>? extraHeaders,
+  }) async {
+    final normalizedBase = baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final url = Uri.parse('$normalizedBase/chat/completions');
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
+      if (extraHeaders != null) ...extraHeaders,
+    };
+
+    final response = await http
+        .post(
+          url,
+          headers: headers,
+          body: json.encode({
+            'messages': [
+              {
+                'role': 'user',
+                'content': [
+                  {'type': 'text', 'text': prompt},
+                  {
+                    'type': 'image_url',
+                    'image_url': {'url': 'data:$mimeType;base64,$base64Image'},
+                  },
+                ],
+              },
+            ],
+            'model': model,
+            'temperature': 0.1,
+            'max_tokens': 1024,
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+
+    if (response.statusCode == 200) {
+      final data = json.decode(response.body);
+      final content = data['choices'][0]['message']['content'] as String;
+      return _parseAIResponse(content);
+    } else {
+      throw Exception(
+        '$providerLabel Error: ${response.statusCode} - ${response.body}',
+      );
+    }
+  }
+
   // --- OPENAI VISION IMPLEMENTATION ---
   Future<AIAnalysis> _analyzeImageOpenAI(
     String base64Image,
@@ -838,46 +1207,288 @@ Rules:
     String apiKey,
     String model,
   ) async {
-    final url = Uri.parse('https://api.openai.com/v1/chat/completions');
-    final activeModel = model.isNotEmpty ? model : 'gpt-4o-mini';
-
+    final activeModel = model.isNotEmpty ? model : 'gpt-4.1-mini';
     try {
-      final response = await http.post(
-        url,
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $apiKey',
-        },
-        body: json.encode({
-          'messages': [
-            {
-              'role': 'user',
-              'content': [
-                {'type': 'text', 'text': prompt},
-                {
-                  'type': 'image_url',
-                  'image_url': {'url': 'data:$mimeType;base64,$base64Image'},
-                },
-              ],
-            },
-          ],
-          'model': activeModel,
-          'temperature': 0.1,
-        }),
+      return await _analyzeImageOpenAIStyle(
+        base64Image: base64Image,
+        mimeType: mimeType,
+        prompt: prompt,
+        apiKey: apiKey,
+        baseUrl: 'https://api.openai.com/v1',
+        model: activeModel,
+        providerLabel: 'OpenAI',
       );
-
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final content = data['choices'][0]['message']['content'] as String;
-        return _parseAIResponse(content);
-      } else {
-        throw Exception(
-          'OpenAI Error: ${response.statusCode} - ${response.body}',
-        );
-      }
     } catch (e) {
       return _generateFallbackAnalysis(e.toString());
     }
+  }
+
+  // --- OPENROUTER VISION IMPLEMENTATION ---
+  Future<AIAnalysis> _analyzeImageOpenRouter(
+    String base64Image,
+    String mimeType,
+    String prompt,
+    String apiKey,
+    String endpoint,
+    String model,
+  ) async {
+    final baseUrl = _normalizeOpenAIBaseUrl(
+      endpoint,
+      fallback: 'https://openrouter.ai/api/v1',
+    );
+    final activeModel = model.isNotEmpty ? model : 'openrouter/free';
+    try {
+      return await _analyzeImageOpenAIStyle(
+        base64Image: base64Image,
+        mimeType: mimeType,
+        prompt: prompt,
+        apiKey: apiKey,
+        baseUrl: baseUrl,
+        model: activeModel,
+        providerLabel: 'OpenRouter',
+        extraHeaders: _openRouterHeaders,
+      );
+    } catch (e) {
+      // openrouter/free may auto-select a text-only model or hit rate limits.
+      final fallback = await _tryCrossProviderVisionFallback(
+        base64Image,
+        mimeType,
+        prompt,
+        excludeProvider: 'openrouter',
+      );
+      if (fallback != null) return fallback;
+      return _generateFallbackAnalysis(e.toString());
+    }
+  }
+
+  // --- XAI GROK VISION IMPLEMENTATION ---
+  Future<AIAnalysis> _analyzeImageGrok(
+    String base64Image,
+    String mimeType,
+    String prompt,
+    String apiKey,
+    String endpoint,
+    String model,
+  ) async {
+    final baseUrl = _normalizeOpenAIBaseUrl(
+      endpoint,
+      fallback: 'https://api.x.ai/v1',
+    );
+    final activeModel = model.isNotEmpty ? model : 'grok-3';
+    try {
+      return await _analyzeImageOpenAIStyle(
+        base64Image: base64Image,
+        mimeType: mimeType,
+        prompt: prompt,
+        apiKey: apiKey,
+        baseUrl: baseUrl,
+        model: activeModel,
+        providerLabel: 'xAI Grok',
+      );
+    } catch (e) {
+      return _generateFallbackAnalysis(e.toString());
+    }
+  }
+
+  // --- CROSS-PROVIDER VISION FALLBACK ---
+  Future<AIAnalysis?> _tryCrossProviderVisionFallback(
+    String base64Image,
+    String mimeType,
+    String prompt, {
+    required String excludeProvider,
+  }) async {
+    final dbHelper = DBHelper();
+    final candidates = [
+      'gemini',
+      'grok',
+      'openai',
+      'github',
+      'claude',
+      'openrouter',
+    ].where((p) => p != excludeProvider);
+
+    for (final candidate in candidates) {
+      final config = await dbHelper.getProviderConfig(candidate);
+      final key = config?['api_key'] ?? '';
+      if (key.isEmpty) continue;
+      final endpoint = config?['api_endpoint'] ?? '';
+      final model = config?['model_name'] ?? '';
+      try {
+        switch (candidate) {
+          case 'gemini':
+            final result = await _analyzeImageGemini(
+              base64Image,
+              mimeType,
+              prompt,
+              key,
+              model.isNotEmpty ? model : 'gemini-3.5-flash-lite',
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+          case 'grok':
+            final result = await _analyzeImageGrok(
+              base64Image,
+              mimeType,
+              prompt,
+              key,
+              endpoint,
+              model.isNotEmpty ? model : 'grok-3',
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+          case 'openai':
+            final result = await _analyzeImageOpenAI(
+              base64Image,
+              mimeType,
+              prompt,
+              key,
+              model.isNotEmpty ? model : 'gpt-4.1-mini',
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+          case 'github':
+            final result = await _analyzeImageGitHub(
+              base64Image,
+              mimeType,
+              prompt,
+              key,
+              endpoint,
+              'openai/gpt-4o-mini',
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+          case 'claude':
+            final result = await _analyzeImageClaude(
+              base64Image,
+              mimeType,
+              prompt,
+              key,
+              model.isNotEmpty ? model : 'claude-sonnet-4-20250514',
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+          case 'openrouter':
+            final result = await _analyzeImageOpenAIStyle(
+              base64Image: base64Image,
+              mimeType: mimeType,
+              prompt: prompt,
+              apiKey: key,
+              baseUrl: _normalizeOpenAIBaseUrl(
+                endpoint,
+                fallback: 'https://openrouter.ai/api/v1',
+              ),
+              model: model.isNotEmpty ? model : 'openrouter/free',
+              providerLabel: 'OpenRouter',
+              extraHeaders: _openRouterHeaders,
+            );
+            if (!_isFallbackAnalysis(result)) return result;
+            break;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Public helper so UI sheets never mistake a fallback error object for real analysis.
+  bool isFallbackAnalysis(AIAnalysis analysis) =>
+      analysis.description.startsWith(
+        'Image saved. AI vision analysis encountered an error',
+      );
+
+  /// Extracts a human-readable, key-redacted error message from a fallback [AIAnalysis].
+  String extractFallbackError(AIAnalysis analysis) {
+    final desc = analysis.description;
+    final marker = 'Details: ';
+    final idx = desc.indexOf(marker);
+    var raw = idx >= 0 ? desc.substring(idx + marker.length).trim() : desc.trim();
+    raw = raw.replaceFirst(RegExp(r'^Exception:\s*'), '');
+    final friendly = _extractApiErrorMessage(raw);
+    return _redactSecrets(friendly ?? raw);
+  }
+
+  String? _extractApiErrorMessage(String raw) {
+    final start = raw.indexOf('{');
+    final end = raw.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        final decoded = json.decode(raw.substring(start, end + 1));
+        if (decoded is Map) {
+          final err = decoded['error'];
+          if (err is Map && err['message'] is String) {
+            final prefix = raw.substring(0, start).replaceFirst(RegExp(r'[:\-\s]+$'), '').trim();
+            final msg = (err['message'] as String).trim();
+            return prefix.isNotEmpty ? '$prefix: $msg' : msg;
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  String _redactSecrets(String text) {
+    return text.replaceAll(RegExp(r'key=[^&\s"\)]+'), 'key=REDACTED');
+  }
+
+  bool _isFallbackAnalysis(AIAnalysis analysis) => isFallbackAnalysis(analysis);
+
+  Future<({String base64Data, String mimeType, int byteCount})>
+      _prepareImageForVision(File imageFile) async {
+    try {
+      final compressed = await FlutterImageCompress.compressWithFile(
+        imageFile.absolute.path,
+        minWidth: 1600,
+        minHeight: 1600,
+        quality: 82,
+        format: CompressFormat.jpeg,
+      );
+      if (compressed != null && compressed.isNotEmpty) {
+        return (
+          base64Data: base64Encode(compressed),
+          mimeType: 'image/jpeg',
+          byteCount: compressed.length,
+        );
+      }
+    } catch (e) {
+      debugPrint('LLMService._prepareImageForVision fallback to raw bytes: $e');
+    }
+    final rawBytes = await imageFile.readAsBytes();
+    return (
+      base64Data: base64Encode(rawBytes),
+      mimeType: _getMimeType(imageFile.path),
+      byteCount: rawBytes.length,
+    );
+  }
+
+  String _extractGeminiText(dynamic data) {
+    if (data is! Map) {
+      throw Exception('Unexpected Gemini response format');
+    }
+    final candidates = data['candidates'];
+    if (candidates is List && candidates.isNotEmpty) {
+      final content = candidates.first['content'];
+      final parts = content is Map ? content['parts'] : null;
+      if (parts is List && parts.isNotEmpty) {
+        final buffer = StringBuffer();
+        for (final part in parts) {
+          if (part is Map && part['thought'] != true && part['text'] is String) {
+            buffer.write(part['text'] as String);
+          }
+        }
+        final text = buffer.toString().trim();
+        if (text.isNotEmpty) return text;
+      }
+      final finishReason = candidates.first['finishReason'];
+      if (finishReason != null && finishReason != 'STOP') {
+        throw Exception('Gemini stopped with reason: $finishReason');
+      }
+    }
+    final promptFeedback = data['promptFeedback'];
+    if (promptFeedback is Map && promptFeedback['blockReason'] != null) {
+      throw Exception(
+        'Gemini blocked the image (${promptFeedback['blockReason']})',
+      );
+    }
+    throw Exception('Gemini returned no text content');
   }
 
   // --- GEMINI VISION IMPLEMENTATION ---
@@ -886,48 +1497,93 @@ Rules:
     String mimeType,
     String prompt,
     String apiKey,
-    String model,
-  ) async {
-    final activeModel = model.isNotEmpty ? model : 'gemini-1.5-flash';
-    final url = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent?key=$apiKey',
-    );
+    String model, {
+    String endpoint = '',
+  }) async {
+    final activeModel = model.isNotEmpty ? model : 'gemini-3.5-flash-lite';
+    final base = endpoint.trim().isNotEmpty
+        ? endpoint.trim().replaceFirst(RegExp(r'/+$'), '')
+        : 'https://generativelanguage.googleapis.com';
+    final candidateModels = <String>[
+      activeModel,
+      'gemini-3.5-flash',
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite-preview',
+    ].toSet().toList();
 
-    try {
-      final response = await http.post(
-        url,
-        headers: {'Content-Type': 'application/json'},
-        body: json.encode({
-          'contents': [
-            {
-              'parts': [
-                {'text': prompt},
+    Future<http.Response> sendForModel(String m, {required bool useJsonMime}) {
+      final url = Uri.parse(
+        '$base/v1beta/models/$m:generateContent?key=$apiKey',
+      );
+      final genConfig = <String, dynamic>{
+        'temperature': 0.1,
+        if (useJsonMime) 'responseMimeType': 'application/json',
+      };
+      return http
+          .post(
+            url,
+            headers: {'Content-Type': 'application/json'},
+            body: json.encode({
+              'contents': [
                 {
-                  'inlineData': {'mimeType': mimeType, 'data': base64Image},
+                  'parts': [
+                    {'text': prompt},
+                    {
+                      'inlineData': {'mimeType': mimeType, 'data': base64Image},
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-          'generationConfig': {
-            'responseMimeType': 'application/json',
-            'temperature': 0.1,
-          },
-        }),
-      );
+              'generationConfig': genConfig,
+            }),
+          )
+          .timeout(const Duration(seconds: 45));
+    }
 
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final content =
-            data['candidates'][0]['content']['parts'][0]['text'] as String;
-        return _parseAIResponse(content);
-      } else {
-        throw Exception(
-          'Gemini Error: ${response.statusCode} - ${response.body}',
+    String? lastError;
+    for (final candidate in candidateModels) {
+      try {
+        var response = await sendForModel(candidate, useJsonMime: true);
+        if (response.statusCode == 400 &&
+            response.body.toLowerCase().contains('responsemimetype')) {
+          debugPrint(
+            'LLMService._analyzeImageGemini($candidate): retrying without responseMimeType',
+          );
+          response = await sendForModel(candidate, useJsonMime: false);
+        }
+
+        if (response.statusCode == 200) {
+          final data = json.decode(response.body);
+          final content = _extractGeminiText(data);
+          debugPrint(
+            'LLMService._analyzeImageGemini($candidate): success (${content.length} chars)',
+          );
+          return _parseAIResponse(content);
+        }
+
+        final shortBody = response.body.length > 400
+            ? '${response.body.substring(0, 400)}...'
+            : response.body;
+        final err = 'Gemini Error (${response.statusCode}) on $candidate: $shortBody';
+        debugPrint('LLMService._analyzeImageGemini: ${_redactSecrets(err)}');
+        lastError = err;
+
+        // Fall back to next free Gemini model on temporary overload or missing model.
+        if (response.statusCode == 503 ||
+            response.statusCode == 429 ||
+            response.statusCode == 404) {
+          continue;
+        }
+        break;
+      } catch (e) {
+        lastError = e.toString();
+        debugPrint(
+          'LLMService._analyzeImageGemini($candidate) exception: ${_redactSecrets(lastError)}',
         );
       }
-    } catch (e) {
-      return _generateFallbackAnalysis(e.toString());
     }
+
+    return _generateFallbackAnalysis(lastError ?? 'Gemini vision request failed.');
   }
 
   // --- CLAUDE VISION IMPLEMENTATION ---
@@ -939,7 +1595,7 @@ Rules:
     String model,
   ) async {
     final url = Uri.parse('https://api.anthropic.com/v1/messages');
-    final activeModel = model.isNotEmpty ? model : 'claude-3-5-sonnet-20241022';
+    final activeModel = model.isNotEmpty ? model : 'claude-sonnet-4-20250514';
 
     try {
       final response = await http.post(
@@ -992,9 +1648,11 @@ Rules:
     String endpoint,
     String model,
   ) async {
-    final localBaseUrl = endpoint.isNotEmpty
-        ? endpoint
-        : 'http://localhost:11434';
+    final localBaseUrl = (endpoint.isNotEmpty
+            ? endpoint
+            : 'http://localhost:11434')
+        .replaceFirst(RegExp(r'/+$'), '')
+        .replaceFirst(RegExp(r'/v1$'), '');
     final activeModel = model.isNotEmpty
         ? model
         : 'llava'; // Default Ollama vision model
@@ -1033,20 +1691,41 @@ Rules:
     }
   }
 
+  static const Map<String, String> _openRouterHeaders = {
+    'HTTP-Referer': 'https://github.com/Shubham-Bhayaje/MEMORY-BOX',
+    'X-Title': 'Memory Box',
+  };
+
+  String _normalizeOpenAIBaseUrl(
+    String url, {
+    required String fallback,
+    bool ensureV1 = false,
+  }) {
+    var clean = url.trim().isNotEmpty ? url.trim() : fallback;
+    clean = clean.replaceFirst(RegExp(r'/+$'), '');
+    if (ensureV1 && !clean.endsWith('/v1')) {
+      clean = '$clean/v1';
+    }
+    return clean;
+  }
+
   // --- OPENAI COMPATIBLE CHAT ASSISTANT ---
   Future<String> _chatOpenAIStyle(
     String systemPrompt,
     String query,
     String apiKey,
     String baseUrl,
-    String model,
-  ) async {
-    final url = Uri.parse('$baseUrl/chat/completions');
+    String model, {
+    Map<String, String>? extraHeaders,
+  }) async {
+    final normalizedBase = baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final url = Uri.parse('$normalizedBase/chat/completions');
     try {
-      final headers = {'Content-Type': 'application/json'};
-      if (apiKey.isNotEmpty) {
-        headers['Authorization'] = 'Bearer $apiKey';
-      }
+      final headers = <String, String>{
+        'Content-Type': 'application/json',
+        if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
+        if (extraHeaders != null) ...extraHeaders,
+      };
 
       final response = await http
           .post(
@@ -1061,7 +1740,7 @@ Rules:
               'temperature': 0.3,
             }),
           )
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 45));
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
@@ -1081,7 +1760,7 @@ Rules:
     String apiKey,
     String model,
   ) async {
-    final activeModel = model.isNotEmpty ? model : 'gemini-1.5-flash';
+    final activeModel = model.isNotEmpty ? model : 'gemini-3.5-flash-lite';
     final url = Uri.parse(
       'https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent?key=$apiKey',
     );
@@ -1102,15 +1781,13 @@ Rules:
               'generationConfig': {'temperature': 0.3},
             }),
           )
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
-        return data['candidates'][0]['content']['parts'][0]['text']
-            .toString()
-            .trim();
+        return _extractGeminiText(data);
       } else {
-        return 'Gemini Error: ${response.statusCode} - ${response.body}';
+        return 'Gemini Error: ${response.statusCode} - ${_redactSecrets(response.body)}';
       }
     } catch (e) {
       return 'Failed to connect to Google Gemini: $e';
@@ -1125,7 +1802,7 @@ Rules:
     String model,
   ) async {
     final url = Uri.parse('https://api.anthropic.com/v1/messages');
-    final activeModel = model.isNotEmpty ? model : 'claude-3-5-sonnet-20241022';
+    final activeModel = model.isNotEmpty ? model : 'claude-sonnet-4-20250514';
 
     try {
       final response = await http
@@ -1181,8 +1858,56 @@ Rules:
       }
       clean = clean.trim();
 
-      final parsed = json.decode(clean);
-      return AIAnalysis.fromMap(parsed);
+      dynamic parsed;
+      try {
+        parsed = json.decode(clean);
+      } catch (_) {
+        final start = clean.indexOf('{');
+        final end = clean.lastIndexOf('}');
+        if (start >= 0 && end > start) {
+          parsed = json.decode(clean.substring(start, end + 1));
+        } else {
+          rethrow;
+        }
+      }
+      if (parsed is List && parsed.isNotEmpty && parsed.first is Map) {
+        parsed = parsed.first;
+      }
+      if (parsed is! Map<String, dynamic>) {
+        throw Exception('Expected JSON object, got ${parsed.runtimeType}');
+      }
+      final safeMap = <String, dynamic>{
+        'title': (parsed['title'] ?? '').toString(),
+        'description': (parsed['description'] ?? '').toString(),
+        'extracted_text': (parsed['extracted_text'] ?? '').toString(),
+        'extracted_urls': parsed['extracted_urls'] is List
+            ? (parsed['extracted_urls'] as List).map((e) => e.toString()).toList()
+            : <String>[],
+        'tags': parsed['tags'] is List
+            ? (parsed['tags'] as List).map((e) => e.toString()).toList()
+            : <String>[],
+      };
+      final raw = AIAnalysis.fromMap(safeMap);
+      final cleanTitle = raw.title.isNotEmpty
+          ? MemoryTextUtils.cleanSubjectTitle(raw.title, fallback: '')
+          : '';
+      final effectiveTitle = cleanTitle.isNotEmpty
+          ? cleanTitle
+          : MemoryTextUtils.cleanSubjectTitle(raw.description, fallback: '');
+      final cleanDesc = MemoryTextUtils.cleanDescription(
+        raw.description,
+        title: effectiveTitle,
+      );
+      final cleanExtracted = MemoryTextUtils.cleanExtractedImageText(
+        raw.extractedText,
+      );
+      return AIAnalysis(
+        title: effectiveTitle,
+        description: cleanDesc,
+        extractedText: cleanExtracted,
+        extractedUrls: raw.extractedUrls,
+        tags: raw.tags,
+      );
     } catch (e) {
       return _generateFallbackAnalysis(
         'Error parsing JSON output: $e\nRaw response: $content',
@@ -1191,9 +1916,10 @@ Rules:
   }
 
   AIAnalysis _generateFallbackAnalysis(String errorMsg) {
+    final safeMsg = _redactSecrets(errorMsg);
     return AIAnalysis(
       description:
-          'Image saved. AI vision analysis encountered an error or needs API keys configured.\nDetails: $errorMsg',
+          'Image saved. AI vision analysis encountered an error or needs API keys configured.\nDetails: $safeMsg',
       extractedText: '',
       extractedUrls: [],
       tags: ['imported', 'image'],

@@ -63,6 +63,43 @@ class SecureStorage {
     return key != null && key.isNotEmpty;
   }
 
+  // Generic secret storage (kept separate from api_key_* AI provider keys)
+  static Future<void> saveSecret(String key, String value) async {
+    final storageKey = 'secret_$key';
+    try {
+      await _storage.write(key: storageKey, value: value);
+      _debugFallbackStore[storageKey] = value;
+    } catch (e) {
+      debugPrint('Failed to save secret $key: $e');
+      if (kDebugMode) {
+        _debugFallbackStore[storageKey] = value;
+        return;
+      }
+      rethrow;
+    }
+  }
+
+  static Future<String?> getSecret(String key) async {
+    final storageKey = 'secret_$key';
+    try {
+      final value = await _storage.read(key: storageKey);
+      return value ?? _debugFallbackStore[storageKey];
+    } catch (e) {
+      debugPrint('Failed to read secret $key: $e');
+      return _debugFallbackStore[storageKey];
+    }
+  }
+
+  static Future<void> deleteSecret(String key) async {
+    final storageKey = 'secret_$key';
+    _debugFallbackStore.remove(storageKey);
+    try {
+      await _storage.delete(key: storageKey);
+    } catch (e) {
+      debugPrint('Failed to delete secret $key: $e');
+    }
+  }
+
   // Get all stored provider keys (for UI display)
   static Future<List<String>> getStoredProviders() async {
     try {

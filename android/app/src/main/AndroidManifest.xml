@@ -2,13 +2,18 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
     <application
         android:label="Memory Box"
         android:name="${applicationName}"
@@ -70,6 +75,56 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Memory Box floating assistant bubble for quick memory capture" />
         </service>
+        <!-- Foreground service for universal screenshot detection across all apps -->
+        <service
+            android:name=".ScreenshotMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Monitors MediaStore for newly captured screenshots across apps so Memory Box can prompt to analyze and save them" />
+        </service>
+        <!-- Daily "On This Day" resurfacing notification receiver -->
+        <receiver
+            android:name=".OnThisDayNotificationReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.memorybox.memorybox.ON_THIS_DAY_TRIGGER" />
+            </intent-filter>
+        </receiver>
+        <!-- Per-memory reminder notification receiver -->
+        <receiver
+            android:name=".ReminderNotificationReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.memorybox.memorybox.MEMORY_REMINDER_TRIGGER" />
+            </intent-filter>
+        </receiver>
+        <!-- Home screen quick-capture widget -->
+        <receiver
+            android:name=".MemoryBoxWidgetProvider"
+            android:exported="true"
+            android:label="Memory Box">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/memory_box_widget_info" />
+        </receiver>
+        <!-- Quick Settings shade tile for zero-overhead capture -->
+        <service
+            android:name=".MemoryBoxTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_memorybox"
+            android:label="Memory Box"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
@@ -92,6 +147,22 @@
         <intent>
             <action android:name="android.intent.action.VIEW"/>
             <data android:scheme="memorybox"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="https"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="http"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="mailto"/>
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW"/>
+            <data android:scheme="tel"/>
         </intent>
     </queries>
 </manifest>

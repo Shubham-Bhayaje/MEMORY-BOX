@@ -117,7 +117,29 @@ class InputValidator {
           return 'API key seems too short';
         }
         break;
+      case 'groq':
+        if (!key.startsWith('gsk_')) {
+          return 'Groq API keys usually start with "gsk_"';
+        }
+        break;
+      case 'openrouter':
+        if (!key.startsWith('sk-or-')) {
+          return 'OpenRouter API keys usually start with "sk-or-"';
+        }
+        break;
+      case 'grok':
+      case 'xai':
+        if (!key.startsWith('xai-')) {
+          return 'xAI Grok API keys usually start with "xai-"';
+        }
+        break;
+      case 'deepseek':
+        if (!key.startsWith('sk-')) {
+          return 'DeepSeek API keys usually start with "sk-"';
+        }
+        break;
       case 'claude':
+      case 'anthropic':
         if (!key.startsWith('sk-ant-')) {
           return 'Claude API keys usually start with "sk-ant-"';
         }
@@ -129,8 +151,8 @@ class InputValidator {
         break;
     }
 
-    // Check for only valid characters
-    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(key)) {
+    // Check for only valid characters (allow '.' for newer Gemini AQ.* keys)
+    if (!RegExp(r'^[a-zA-Z0-9_.-]+$').hasMatch(key)) {
       return 'API key contains invalid characters';
     }
 

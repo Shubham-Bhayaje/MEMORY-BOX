@@ -98,6 +98,10 @@ class ShareReceiverService {
           // Text or URL shared
           final content = file.path; // For text type, path contains the text
           if (content.isNotEmpty) {
+            // Ignore internal deep-links (floating bubble, widgets, QS tile).
+            if (content.trimLeft().toLowerCase().startsWith('memorybox://')) {
+              continue;
+            }
             // Check if it's actually a URL
             if (_urlRegex.hasMatch(content)) {
               final urls = _urlRegex

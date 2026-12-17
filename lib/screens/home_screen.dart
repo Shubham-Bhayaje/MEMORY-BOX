@@ -1,12 +1,8 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:local_auth/local_auth.dart';
 import '../theme/app_theme.dart';
@@ -14,8 +10,10 @@ import '../database/db_helper.dart';
 import 'memory_feed.dart';
 import 'chat_screen.dart';
 import 'settings_screen.dart';
+import 'settings/capture_settings_page.dart';
 import 'add_memory_sheet.dart';
 import 'floating_assistant.dart';
+import '../services/home_widget_service.dart';
 import '../services/share_receiver_service.dart';
 import '../services/screenshot_detector_service.dart';
 import 'screenshot_review_sheet.dart';
@@ -31,6 +29,7 @@ class _HomeScreenState extends State<HomeScreen>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   int _currentIndex = 0;
   final GlobalKey<MemoryFeedState> _feedKey = GlobalKey<MemoryFeedState>();
+  final GlobalKey<ChatScreenState> _chatKey = GlobalKey<ChatScreenState>();
   final GlobalKey _screenshotKey = GlobalKey();
   final GlobalKey<FloatingAssistantOverlayState> _assistantKey =
       GlobalKey<FloatingAssistantOverlayState>();
@@ -41,10 +40,18 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isLocked = false;
   bool _biometricEnabled = false;
   bool _isAuthenticating = false;
+  bool _isRequestingPermission = false;
+  bool _mediaPermissionChecked = false;
   final ShareReceiverService _shareReceiver = ShareReceiverService.instance;
   StreamSubscription<SharedContent>? _shareSubscription;
   final ScreenshotDetectorService _screenshotDetector = ScreenshotDetectorService.instance;
   StreamSubscription<DetectedScreenshot>? _screenshotSubscription;
+  StreamSubscription<dynamic>? _overlaySubscription;
+  String? _lastOverlayAction;
+  DateTime? _lastOverlayActionAt;
+  final List<DetectedScreenshot> _pendingScreenshots = [];
+  bool _isScreenshotSheetOpen = false;
+  bool _isFabVisible = true;
   Timer? _lockTimer;
 
   @override
@@ -58,50 +65,230 @@ class _HomeScreenState extends State<HomeScreen>
     _initSystemOverlay();
     _initShareReceiver();
     _initScreenshotDetector();
+    _initWidgetAndReminderActions();
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _refreshOverlayState();
       _checkAndProcessPendingOverlayAction();
       _checkInitialBiometricLock();
+      _consumePendingLaunchAction();
+      _consumePendingRecallHistory();
     });
+  }
+
+  void _initWidgetAndReminderActions() {
+    HomeWidgetService.instance.setLaunchActionHandler((action) {
+      if (!mounted) return;
+      if (_isLocked && _biometricEnabled) {
+        _authenticateBiometricsAndThen(() => _handleLaunchAction(action));
+      } else {
+        _handleLaunchAction(action);
+      }
+    });
+  }
+
+  Future<void> _consumePendingLaunchAction() async {
+    final action = await HomeWidgetService.instance.consumePendingAction();
+    if (!mounted || action == null) return;
+    if (_isLocked && _biometricEnabled) {
+      _authenticateBiometricsAndThen(() => _handleLaunchAction(action));
+    } else {
+      _handleLaunchAction(action);
+    }
+  }
+
+  bool _isDuplicateOverlayAction(String key) {
+    final now = DateTime.now();
+    if (_lastOverlayAction == key &&
+        _lastOverlayActionAt != null &&
+        now.difference(_lastOverlayActionAt!) < const Duration(milliseconds: 900)) {
+      return true;
+    }
+    _lastOverlayAction = key;
+    _lastOverlayActionAt = now;
+    return false;
+  }
+
+  void _handleLaunchAction(LaunchAction action) {
+    if (!mounted) return;
+    if (action.action == 'capture' && action.type != null) {
+      final type = action.type!;
+      final dedupKey = '$type:${action.text ?? ''}';
+      if (_isDuplicateOverlayAction(dedupKey)) return;
+      _executeCaptureType(type, initialContent: action.text);
+    } else if (action.action == 'open_memory' && action.memoryId != null) {
+      _selectTab(0);
+      Future.delayed(const Duration(milliseconds: 120), () {
+        if (mounted) {
+          _feedKey.currentState?.openMemoryById(action.memoryId!);
+        }
+      });
+    }
+  }
+
+  void _executeCaptureType(String type, {String? initialContent}) {
+    if (!mounted) return;
+    switch (type) {
+      case 'text':
+        _selectTab(0);
+        _openAddMemory(initialType: 'text', initialContent: initialContent);
+        break;
+      case 'voice':
+        _selectTab(0);
+        _openAddMemory(initialType: 'voice');
+        break;
+      case 'photo':
+      case 'image':
+      case 'screenshot':
+        _selectTab(0);
+        _openAddMemory(initialType: 'photo');
+        break;
+      case 'voice_assistant':
+        if (Navigator.of(context).canPop()) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+        _selectTab(1);
+        Future.delayed(const Duration(milliseconds: 300), () {
+          if (mounted) _assistantKey.currentState?.startVoiceAssistant();
+        });
+        break;
+      case 'recall':
+        if (Navigator.of(context).canPop()) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+        _selectTab(1);
+        break;
+      case 'open_app':
+        break;
+    }
   }
 
   /// Initialize screenshot auto-detection listener.
   void _initScreenshotDetector() {
     _screenshotDetector.init();
-    _screenshotSubscription = _screenshotDetector.stream.listen((DetectedScreenshot screenshot) {
+    _screenshotSubscription = _screenshotDetector.stream.listen((DetectedScreenshot screenshot) async {
       if (!mounted) return;
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      debugPrint(
+        'HomeScreen: detected screenshot "${screenshot.name}" '
+        '(lifecycle=$lifecycle, locked=$_isLocked, sheetOpen=$_isScreenshotSheetOpen)',
+      );
       if (_isLocked && _biometricEnabled) {
-        _authenticateBiometricsAndThen(() => _showScreenshotReview(screenshot));
+        _authenticateBiometricsAndThen(() => _enqueueScreenshotReview(screenshot));
       } else {
-        _showScreenshotReview(screenshot);
+        _enqueueScreenshotReview(screenshot);
       }
     });
   }
 
-  /// Show the screenshot review sheet for an auto-detected screenshot.
-  void _showScreenshotReview(DetectedScreenshot screenshot) {
-    if (!mounted) return;
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => ScreenshotReviewSheet(
-        screenshotFile: screenshot.file,
-        onMemoryAdded: () {
-          _feedKey.currentState?.loadMemories();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Screenshot saved to Memory Box!'),
-                behavior: SnackBarBehavior.floating,
-                duration: Duration(seconds: 2),
+  /// Request Android media & notification permissions once per launch (after vault unlock)
+  /// so ScreenshotMonitorService can detect screenshots anywhere on the phone.
+  Future<void> _ensureScreenshotPermission() async {
+    if (_mediaPermissionChecked || _isRequestingPermission || !mounted) return;
+    _mediaPermissionChecked = true;
+    _isRequestingPermission = true;
+    try {
+      final status = await _screenshotDetector.ensurePermission();
+      if (!mounted) return;
+      if (status == 'granted') {
+        final hasNotif = await _screenshotDetector.hasNotificationPermission();
+        if (!hasNotif) {
+          await _screenshotDetector.requestNotificationPermission();
+        }
+        final monitorEnabled =
+            await _screenshotDetector.isUniversalMonitorEnabled();
+        if (monitorEnabled) {
+          await _screenshotDetector.startUniversalMonitor();
+        }
+        final canOverlay = await _screenshotDetector.canDrawOverlays();
+        if (!canOverlay && monitorEnabled && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text(
+                'Enable "Display over other apps" so screenshots taken anywhere auto-open Memory Box.',
               ),
-            );
-          }
-        },
-      ),
-    );
+              behavior: SnackBarBehavior.floating,
+              duration: const Duration(seconds: 6),
+              action: SnackBarAction(
+                label: 'Enable',
+                onPressed: () {
+                  _screenshotDetector.requestOverlayPermission();
+                },
+              ),
+            ),
+          );
+        }
+      } else if (status == 'limited') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Choose "Allow all" photos access in Settings for automatic screenshot detection.',
+            ),
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 4),
+          ),
+        );
+      } else if (status == 'denied') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Photo access is needed for automatic screenshot detection.',
+            ),
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 4),
+          ),
+        );
+      }
+    } finally {
+      _isRequestingPermission = false;
+      _lockTimer?.cancel();
+      _lockTimer = null;
+    }
+  }
+
+  /// Queue screenshots so rapid back-to-back captures don't stack overlapping bottom sheets.
+  void _enqueueScreenshotReview(DetectedScreenshot screenshot) {
+    if (!mounted) return;
+    _pendingScreenshots.add(screenshot);
+    if (!_isScreenshotSheetOpen) {
+      _showNextQueuedScreenshot();
+    }
+  }
+
+  /// Show the next queued screenshot review sheet.
+  Future<void> _showNextQueuedScreenshot() async {
+    if (!mounted || _isScreenshotSheetOpen || _pendingScreenshots.isEmpty) return;
+    final screenshot = _pendingScreenshots.removeAt(0);
+    _isScreenshotSheetOpen = true;
+    try {
+      await showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (ctx) => ScreenshotReviewSheet(
+          screenshotFile: screenshot.file,
+          onMemoryAdded: () {
+            _feedKey.currentState?.loadMemories();
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Screenshot saved to Memory Box!'),
+                  behavior: SnackBarBehavior.floating,
+                  duration: Duration(seconds: 2),
+                ),
+              );
+            }
+          },
+        ),
+      );
+    } finally {
+      _isScreenshotSheetOpen = false;
+      if (mounted && _pendingScreenshots.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _showNextQueuedScreenshot();
+        });
+      }
+    }
   }
 
   /// Initialize the share receiver to listen for content shared from other apps.
@@ -173,12 +360,17 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      if (_biometricEnabled && !_isLocked) {
+      if (_biometricEnabled && !_isLocked && !_isRequestingPermission && !_isAuthenticating) {
         // Start a grace period — only lock if the app stays in background for 5+ seconds.
         // This prevents locking on brief events like notification shade, permission dialogs, etc.
         _lockTimer?.cancel();
         _lockTimer = Timer(const Duration(seconds: 5), () {
-          if (mounted && _biometricEnabled) {
+          final currentState = WidgetsBinding.instance.lifecycleState;
+          if (mounted &&
+              _biometricEnabled &&
+              !_isRequestingPermission &&
+              !_isAuthenticating &&
+              currentState != AppLifecycleState.resumed) {
             setState(() => _isLocked = true);
           }
         });
@@ -190,6 +382,9 @@ class _HomeScreenState extends State<HomeScreen>
       _refreshOverlayState();
       _checkAndProcessPendingOverlayAction();
       _checkBiometricOnResume();
+      if (_currentIndex == 1) {
+        _chatKey.currentState?.reloadSharedHistory();
+      }
     }
   }
 
@@ -199,9 +394,15 @@ class _HomeScreenState extends State<HomeScreen>
       _biometricEnabled = enabled;
       if (enabled && mounted) {
         setState(() => _isLocked = true);
-        _authenticateBiometrics();
+        await _authenticateBiometrics();
+      } else if (mounted) {
+        await _ensureScreenshotPermission();
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted && !_isLocked) {
+        await _ensureScreenshotPermission();
+      }
+    }
   }
 
   Future<void> _checkBiometricOnResume() async {
@@ -229,6 +430,7 @@ class _HomeScreenState extends State<HomeScreen>
         setState(() {
           _isLocked = false;
         });
+        await _ensureScreenshotPermission();
       }
     } catch (e) {
       debugPrint('Biometric authentication error: $e');
@@ -247,74 +449,24 @@ class _HomeScreenState extends State<HomeScreen>
 
       if (!mounted) return;
 
-      switch (action) {
-        case 'open_text':
-          _openAddMemory(initialType: 'text');
-          break;
-        case 'open_photo':
-          _openAddMemory(initialType: 'photo');
-          break;
-        case 'open_voice':
-          _openAddMemory(initialType: 'voice');
-          break;
-        case 'open_screenshot':
-          final path = await _captureScreenshot();
-          if (path != null) {
-            _assistantKey.currentState?.openScreenshotWithFile(File(path));
-          }
-          break;
-        case 'open_voice_assistant':
-          _selectTab(1);
-          Future.delayed(const Duration(milliseconds: 350), () {
-            _assistantKey.currentState?.startVoiceAssistant();
-          });
-          break;
-        case 'open_app':
-          break;
+      final mappedType = switch (action) {
+        'open_text' || 'text' => 'text',
+        'open_photo' || 'open_image' || 'open_screenshot' || 'photo' || 'image' => 'photo',
+        'open_voice' || 'voice' => 'voice',
+        'open_voice_assistant' || 'voice_assistant' => 'voice_assistant',
+        'open_recall' || 'recall' => 'recall',
+        _ => null,
+      };
+      if (mappedType == null) return;
+      if (_isDuplicateOverlayAction('$mappedType:')) return;
+
+      if (_isLocked && _biometricEnabled) {
+        _authenticateBiometricsAndThen(() => _executeCaptureType(mappedType));
+      } else {
+        _executeCaptureType(mappedType);
       }
     } catch (e) {
       debugPrint('Error checking or processing pending overlay action: $e');
-    }
-  }
-
-  Future<String?> _captureScreenshot() async {
-    try {
-      if (WidgetsBinding.instance.schedulerPhase != SchedulerPhase.idle) {
-        await WidgetsBinding.instance.endOfFrame;
-      }
-      await Future.delayed(const Duration(milliseconds: 50));
-
-      RenderRepaintBoundary? boundary;
-      for (int i = 0; i < 5; i++) {
-        boundary =
-            _screenshotKey.currentContext?.findRenderObject()
-                as RenderRepaintBoundary?;
-        if (boundary != null && !boundary.debugNeedsPaint) {
-          break;
-        }
-        await WidgetsBinding.instance.endOfFrame;
-        await Future.delayed(const Duration(milliseconds: 50));
-      }
-
-      if (boundary == null) {
-        debugPrint('RepaintBoundary context or render object not found.');
-        return null;
-      }
-
-      final image = await boundary.toImage(pixelRatio: 2.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (byteData == null) return null;
-
-      final pngBytes = byteData.buffer.asUint8List();
-      final dir = await getApplicationDocumentsDirectory();
-      final path =
-          '${dir.path}/screenshot_${DateTime.now().millisecondsSinceEpoch}.png';
-      final file = File(path);
-      await file.writeAsBytes(pngBytes);
-      return path;
-    } catch (e) {
-      debugPrint('Failed to capture screenshot in home screen: $e');
-      return null;
     }
   }
 
@@ -331,6 +483,9 @@ class _HomeScreenState extends State<HomeScreen>
   static const _appLauncherChannel = MethodChannel(
     'com.memorybox.memorybox/app_launcher',
   );
+  static const _overlayBridgeChannel = MethodChannel(
+    'com.memorybox.memorybox/overlay_bridge',
+  );
 
   Future<void> _bringAppToForeground() async {
     try {
@@ -341,40 +496,110 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _initSystemOverlay() async {
-    FlutterOverlayWindow.overlayListener.listen((data) {
-      debugPrint('Overlay event received in main app: $data');
-      if (data == 'open_text') {
-        _bringAppToForeground().then(
-          (_) => _openAddMemory(initialType: 'text'),
+    _overlayBridgeChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onOverlayEvent') {
+        final args = call.arguments as Map?;
+        final event = args?['event']?.toString() ?? '';
+        if (event == 'recall_history') {
+          _applyRecallHistoryPayload(args);
+          return null;
+        }
+        _handleOverlayEvent(event);
+      }
+      return null;
+    });
+    _overlaySubscription = FlutterOverlayWindow.overlayListener.listen((data) {
+      _handleOverlayEvent(data?.toString() ?? '');
+    });
+  }
+
+  Future<void> _consumePendingRecallHistory() async {
+    try {
+      final result = await _overlayBridgeChannel
+          .invokeMethod<dynamic>('consumePendingRecallHistory');
+      if (result is Map) {
+        _applyRecallHistoryPayload(result);
+      }
+    } catch (_) {}
+  }
+
+  void _applyRecallHistoryPayload(Map<dynamic, dynamic>? args) {
+    if (!mounted || args == null) return;
+    final rawList = args['messages'] as List?;
+    final messages = rawList
+            ?.whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList() ??
+        const <Map<String, dynamic>>[];
+    final draft = args['draft']?.toString();
+
+    void deliver() {
+      if (!mounted) return;
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+      _selectTab(1);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _chatKey.currentState?.importOverlayConversation(
+          messages,
+          draft: draft,
         );
-      } else if (data == 'open_photo') {
-        _bringAppToForeground().then(
-          (_) => _openAddMemory(initialType: 'photo'),
+      });
+    }
+
+    if (_isLocked && _biometricEnabled) {
+      _authenticateBiometricsAndThen(deliver);
+    } else {
+      deliver();
+    }
+  }
+
+  void _handleOverlayEvent(String raw) {
+    debugPrint('Overlay event received in main app: $raw');
+    if (raw.isEmpty) return;
+
+    if (raw == 'close_bubble') {
+      _dbHelper.updateSystemOverlayEnabled(false).then((_) {
+        _refreshOverlayState();
+        CaptureSettingsPage.notifyOverlayChanged();
+      });
+      return;
+    }
+    if (raw == 'memory_saved') {
+      _feedKey.currentState?.loadMemories();
+      unawaited(HomeWidgetService.instance.refreshWidget());
+      return;
+    }
+
+    String? type;
+    String? noteText;
+    if (raw.startsWith('quick_note:')) {
+      type = 'text';
+      noteText = raw.substring('quick_note:'.length).trim();
+    } else {
+      type = switch (raw) {
+        'open_text' || 'text' => 'text',
+        'open_photo' || 'open_image' || 'photo' || 'image' => 'photo',
+        'open_voice' || 'voice' => 'voice',
+        'open_voice_assistant' || 'voice_assistant' => 'voice_assistant',
+        'open_recall' || 'recall' => 'recall',
+        'open_app' => 'open_app',
+        _ => null,
+      };
+    }
+    if (type == null) return;
+    final resolvedType = type;
+    if (_isDuplicateOverlayAction('$resolvedType:${noteText ?? ''}')) return;
+
+    _bringAppToForeground().then((_) {
+      if (!mounted) return;
+      if (_isLocked && _biometricEnabled) {
+        _authenticateBiometricsAndThen(
+          () => _executeCaptureType(resolvedType, initialContent: noteText),
         );
-      } else if (data == 'open_voice') {
-        _bringAppToForeground().then(
-          (_) => _openAddMemory(initialType: 'voice'),
-        );
-      } else if (data == 'open_screenshot') {
-        _bringAppToForeground().then((_) async {
-          final path = await _captureScreenshot();
-          if (path != null) {
-            _assistantKey.currentState?.openScreenshotWithFile(File(path));
-          }
-        });
-      } else if (data == 'open_voice_assistant') {
-        _bringAppToForeground().then((_) {
-          _selectTab(1);
-          Future.delayed(const Duration(milliseconds: 300), () {
-            _assistantKey.currentState?.startVoiceAssistant();
-          });
-        });
-      } else if (data == 'open_app') {
-        _bringAppToForeground();
-      } else if (data == 'close_bubble') {
-        _dbHelper.updateSystemOverlayEnabled(false).then((_) {
-          _refreshOverlayState();
-        });
+      } else {
+        _executeCaptureType(resolvedType, initialContent: noteText);
       }
     });
   }
@@ -385,6 +610,9 @@ class _HomeScreenState extends State<HomeScreen>
     _fabController.dispose();
     _shareSubscription?.cancel();
     _screenshotSubscription?.cancel();
+    _overlaySubscription?.cancel();
+    _overlayBridgeChannel.setMethodCallHandler(null);
+    HomeWidgetService.instance.clearLaunchActionHandler();
     _lockTimer?.cancel();
     super.dispose();
   }
@@ -393,19 +621,26 @@ class _HomeScreenState extends State<HomeScreen>
     if (!mounted) return;
     setState(() => _currentIndex = index);
     if (index == 0) {
+      _isFabVisible = true;
       _fabController.forward();
     } else {
       _fabController.reverse();
+      if (index == 1) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _chatKey.currentState?.reloadSharedHistory();
+        });
+      }
     }
   }
 
-  void _openAddMemory({String? initialType}) {
+  void _openAddMemory({String? initialType, String? initialContent}) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => AddMemorySheet(
         initialType: initialType,
+        initialContent: initialContent,
         onMemoryAdded: () {
           _feedKey.currentState?.loadMemories();
         },
@@ -420,32 +655,49 @@ class _HomeScreenState extends State<HomeScreen>
         RepaintBoundary(
           key: _screenshotKey,
           child: Scaffold(
-            extendBody: true,
+            extendBody: false,
             body: Stack(
               children: [
                 SafeArea(
                   bottom: false,
-                  child: IndexedStack(
-                    index: _currentIndex,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(top: 64.0),
-                        child: MemoryFeed(
-                          key: _feedKey,
-                          onMemoriesChanged: () {
-                            if (mounted) setState(() {});
-                          },
+                  child: NotificationListener<UserScrollNotification>(
+                    onNotification: (notification) {
+                      if (_currentIndex == 0) {
+                        if (notification.direction == ScrollDirection.reverse &&
+                            _isFabVisible) {
+                          _isFabVisible = false;
+                          _fabController.reverse();
+                        } else if (notification.direction ==
+                                ScrollDirection.forward &&
+                            !_isFabVisible) {
+                          _isFabVisible = true;
+                          _fabController.forward();
+                        }
+                      }
+                      return false;
+                    },
+                    child: IndexedStack(
+                      index: _currentIndex,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 64.0),
+                          child: MemoryFeed(
+                            key: _feedKey,
+                            onMemoriesChanged: () {
+                              if (mounted) setState(() {});
+                            },
+                          ),
                         ),
-                      ),
-                      const Padding(
-                        padding: EdgeInsets.only(top: 64.0),
-                        child: ChatScreen(),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 64.0),
-                        child: SettingsScreen(onOverlayToggled: _refreshOverlayState),
-                      ),
-                    ],
+                        Padding(
+                          padding: const EdgeInsets.only(top: 64.0),
+                          child: ChatScreen(key: _chatKey),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 64.0),
+                          child: SettingsScreen(onOverlayToggled: _refreshOverlayState),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 Positioned(
@@ -456,43 +708,7 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
               ],
             ),
-            floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
-            floatingActionButton: Padding(
-              padding: const EdgeInsets.only(bottom: 12.0, right: 6.0),
-              child: (_currentIndex == 0 && (_feedKey.currentState?.hasMemories ?? false))
-                  ? ScaleTransition(
-                      scale: CurvedAnimation(
-                        parent: _fabController,
-                        curve: Curves.easeOutBack,
-                      ),
-                      child: Semantics(
-                        button: true,
-                        label: 'Capture a new memory',
-                        child: Container(
-                          width: 56,
-                          height: 56,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            gradient: AppTheme.fabGradient,
-                            boxShadow: AppTheme.fabShadow,
-                          ),
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: _openAddMemory,
-                              child: const Icon(
-                                Icons.add,
-                                color: Colors.white,
-                                size: 30,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    )
-                  : null,
-            ),
+            floatingActionButton: null,
             bottomNavigationBar: _buildBottomNav(),
           ),
         ),
@@ -504,6 +720,7 @@ class _HomeScreenState extends State<HomeScreen>
             onMemoryAdded: () {
               _feedKey.currentState?.loadMemories();
             },
+            onOpenRecall: () => _selectTab(1),
           ),
         ),
         if (_isLocked)
@@ -562,7 +779,7 @@ class _HomeScreenState extends State<HomeScreen>
                     const SizedBox(height: 24),
                     Text(
                       'Memory Box',
-                      style: GoogleFonts.inter(
+                      style: GoogleFonts.newsreader(
                         fontSize: 26,
                         fontWeight: FontWeight.w800,
                         color: AppTheme.primary,
@@ -638,49 +855,48 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildHeader() {
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-        child: Container(
-          height: 64 + MediaQuery.of(context).padding.top,
-          padding: EdgeInsets.only(
-            top: MediaQuery.of(context).padding.top,
-            left: 20,
-            right: 20,
-          ),
-          decoration: BoxDecoration(
-            color: AppTheme.surface.withValues(alpha: 0.6),
-          ),
-          child: Row(
-            children: [
-              Image.asset(
-                'assets/images/logo.png',
-                width: 34,
-                height: 34,
-              ),
-              const SizedBox(width: 10),
-              Text(
-                'Memory Box',
-                style: GoogleFonts.inter(
-                  color: AppTheme.primary,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
-                ),
-              ),
-            ],
-          ),
+    return Container(
+      height: 64 + MediaQuery.of(context).padding.top,
+      padding: EdgeInsets.only(
+        top: MediaQuery.of(context).padding.top,
+        left: 20,
+        right: 20,
+      ),
+      decoration: const BoxDecoration(
+        color: AppTheme.surface,
+        border: Border(
+          bottom: BorderSide(color: AppTheme.outlineVariant, width: 1),
         ),
+      ),
+      child: Row(
+        children: [
+          Image.asset(
+            'assets/images/logo.png',
+            width: 32,
+            height: 32,
+          ),
+          const SizedBox(width: 10),
+          Text(
+            'Memory Box',
+            style: GoogleFonts.newsreader(
+              color: AppTheme.primary,
+              fontSize: 22,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.3,
+            ),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildBottomNav() {
     return Container(
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.9),
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-        boxShadow: AppTheme.navShadow,
+      decoration: const BoxDecoration(
+        color: AppTheme.surfaceContainerLowest,
+        border: Border(
+          top: BorderSide(color: AppTheme.outlineVariant, width: 1),
+        ),
       ),
       child: SafeArea(
         child: Padding(
@@ -688,9 +904,9 @@ class _HomeScreenState extends State<HomeScreen>
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
-              _buildNavItem(0, Icons.timeline, 'Feed'),
-              _buildNavItem(1, Icons.psychology, 'Recall'),
-              _buildNavItem(2, Icons.settings, 'Settings'),
+              _buildNavItem(0, Icons.timeline_rounded, 'Feed'),
+              _buildNavItem(1, Icons.psychology_outlined, 'Recall'),
+              _buildNavItem(2, Icons.settings_outlined, 'Settings'),
             ],
           ),
         ),
@@ -707,25 +923,26 @@ class _HomeScreenState extends State<HomeScreen>
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
             decoration: BoxDecoration(
               color: isSelected
-                  ? AppTheme.secondaryContainer
+                  ? AppTheme.secondaryFixed
                   : Colors.transparent,
               borderRadius: BorderRadius.circular(AppTheme.radiusFull),
             ),
             child: Icon(
               icon,
-              color: isSelected ? Colors.white : AppTheme.onSurfaceVariant,
-              size: 24,
+              color: isSelected ? AppTheme.secondary : AppTheme.onSurfaceVariant,
+              size: 22,
             ),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 3),
           Text(
             label,
-            style: AppTheme.labelCaps.copyWith(
-              color: isSelected ? AppTheme.secondaryContainer : AppTheme.onSurfaceVariant,
-              fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+            style: GoogleFonts.newsreader(
+              fontSize: 12,
+              color: isSelected ? AppTheme.secondary : AppTheme.onSurfaceVariant,
+              fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
             ),
           ),
         ],
