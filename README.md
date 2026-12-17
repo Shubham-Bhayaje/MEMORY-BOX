@@ -43,8 +43,14 @@ Download the latest **`Memory Box.apk`** from the [Releases](https://github.com/
 
 ## Screenshots
 
+| Floating Bubble Menu | Quick Recall Popup | Synced Recall Tab |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/bubble-menu.png" alt="Floating capture bubble menu" width="250" /> | <img src="docs/screenshots/quick-recall.png" alt="Quick Recall popup over Settings" width="250" /> | <img src="docs/screenshots/recall.png" alt="Synced full Recall tab" width="250" /> |
+| **Settings Hub** | **AI Model & Providers** | **Capture & Screenshots** |
+| <img src="docs/screenshots/settings.png" alt="Modular Settings hub" width="250" /> | <img src="docs/screenshots/ai-model.png" alt="AI Model configuration" width="250" /> | <img src="docs/screenshots/capture-settings.png" alt="Capture and Screenshots settings" width="250" /> |
+
 <p align="center">
-  <em>Clean showcase screenshots (with sample data, no personal memories) will be added to <code>docs/screenshots/</code> in a follow-up update.</em>
+  <sub>Captured on device with personal data, notification bar, and API keys excluded.</sub>
 </p>
 
 ---
@@ -254,7 +260,18 @@ The release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
 
 ## Privacy
 
-Memory Box stores your memories locally on-device in SQLite and keeps API keys inside platform-encrypted storage (`flutter_secure_storage`). Network requests are made **only** when you explicitly invoke an AI feature (analysis, Recall, embeddings, transcription, or optional sync/Telegram), sending the relevant prompt or image strictly to the provider you configured.
+<table>
+  <tr>
+    <td valign="top">
+      Memory Box stores your memories locally on-device in SQLite and keeps API keys inside platform-encrypted storage (<code>flutter_secure_storage</code>). Network requests are made <strong>only</strong> when you explicitly invoke an AI feature (analysis, Recall, embeddings, transcription, or optional sync/Telegram), sending the relevant prompt or image strictly to the provider you configured.
+      <br/><br/>
+      The in-app <strong>Security &amp; Privacy</strong> screen lists the exact payload sent for each feature (Recall Chat, Photos &amp; Screenshots, Voice Transcription, Note Suggestions, and optional Location &amp; Weather).
+    </td>
+    <td align="center" width="240">
+      <img src="docs/screenshots/security-privacy.png" alt="Security and Privacy transparency screen" width="210" />
+    </td>
+  </tr>
+</table>
 
 ---
 
