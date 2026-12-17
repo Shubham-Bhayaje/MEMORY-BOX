@@ -8,6 +8,20 @@ import '../models/memory.dart';
 import '../utils/memory_resurfacer.dart';
 import '../utils/secure_storage.dart';
 
+class VaultImportResult {
+  final int imported;
+  final int skipped;
+  final int mediaRestored;
+  final int failed;
+
+  const VaultImportResult({
+    required this.imported,
+    required this.skipped,
+    required this.mediaRestored,
+    required this.failed,
+  });
+}
+
 class DBHelper {
   static final DBHelper _instance = DBHelper._internal();
   factory DBHelper() => _instance;
@@ -903,6 +917,217 @@ class DBHelper {
     final zipFile = File(join(outputDir.path, 'memory_box_backup_$timestamp.zip'));
     await zipFile.writeAsBytes(zipData);
     return zipFile;
+  }
+
+  /// Restores a Memory Box vault from either a `.zip` archive (produced by
+  /// [exportVaultAsZip]) or a `.json` dump (produced by [exportAllDataAsJson]),
+  /// auto-detecting format by file extension or magic bytes.
+  Future<VaultImportResult> importVaultFromFile(
+    File file, {
+    Directory? mediaOutputDirectory,
+  }) async {
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) {
+      throw const FormatException('The selected backup file is empty.');
+    }
+
+    final lowerName = basename(file.path).toLowerCase();
+    final isZipMagic = bytes.length >= 2 && bytes[0] == 0x50 && bytes[1] == 0x4B;
+    if (lowerName.endsWith('.zip') || isZipMagic) {
+      return importVaultFromZipBytes(
+        bytes,
+        mediaOutputDirectory: mediaOutputDirectory,
+      );
+    }
+
+    final content = utf8.decode(bytes);
+    return importVaultFromJson(content);
+  }
+
+  /// Restores memories and `media/` attachments from a Memory Box backup ZIP.
+  /// Duplicate memory IDs already stored locally are skipped.
+  Future<VaultImportResult> importVaultFromZip(
+    File zipFile, {
+    Directory? mediaOutputDirectory,
+  }) async {
+    final bytes = await zipFile.readAsBytes();
+    return importVaultFromZipBytes(
+      bytes,
+      mediaOutputDirectory: mediaOutputDirectory,
+    );
+  }
+
+  Future<VaultImportResult> importVaultFromZipBytes(
+    List<int> zipBytes, {
+    Directory? mediaOutputDirectory,
+  }) async {
+    final Archive archive;
+    try {
+      archive = ZipDecoder().decodeBytes(zipBytes);
+    } catch (_) {
+      throw const FormatException('Could not read ZIP archive.');
+    }
+
+    ArchiveFile? jsonEntry;
+    final mediaEntries = <ArchiveFile>[];
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final normalized = entry.name.replaceAll('\\', '/');
+      if (normalized == 'memories.json' ||
+          normalized.endsWith('/memories.json')) {
+        jsonEntry ??= entry;
+      } else if (normalized.startsWith('media/') ||
+          normalized.contains('/media/')) {
+        mediaEntries.add(entry);
+      }
+    }
+
+    if (jsonEntry == null) {
+      throw const FormatException(
+        'This ZIP does not contain memories.json (not a Memory Box backup).',
+      );
+    }
+
+    final restoredMediaByName = <String, String>{};
+    var mediaRestored = 0;
+
+    if (mediaEntries.isNotEmpty) {
+      Directory mediaDir;
+      if (mediaOutputDirectory != null) {
+        mediaDir = mediaOutputDirectory;
+      } else {
+        try {
+          final docs = await getApplicationDocumentsDirectory();
+          mediaDir = Directory(join(docs.path, 'imported_media'));
+        } catch (_) {
+          mediaDir = Directory(join(Directory.systemTemp.path, 'imported_media'));
+        }
+      }
+      if (!await mediaDir.exists()) {
+        await mediaDir.create(recursive: true);
+      }
+
+      for (final entry in mediaEntries) {
+        final safeName = basename(entry.name.replaceAll('\\', '/'));
+        if (safeName.isEmpty || safeName == '.' || safeName == '..') continue;
+        final dest = File(join(mediaDir.path, safeName));
+        if (!await dest.exists()) {
+          await dest.writeAsBytes(entry.content);
+          mediaRestored++;
+        }
+        restoredMediaByName[safeName] = dest.path;
+      }
+    }
+
+    final jsonContent = utf8.decode(jsonEntry.content);
+    return _importMemoriesFromJsonString(
+      jsonContent,
+      restoredMediaByName: restoredMediaByName,
+      mediaRestored: mediaRestored,
+    );
+  }
+
+  /// Restores memories from a JSON string exported by [exportAllDataAsJson]
+  /// (or a raw JSON array of memory maps). Duplicate memory IDs are skipped.
+  Future<VaultImportResult> importVaultFromJson(String jsonContent) async {
+    return _importMemoriesFromJsonString(jsonContent);
+  }
+
+  Future<VaultImportResult> _importMemoriesFromJsonString(
+    String jsonContent, {
+    Map<String, String> restoredMediaByName = const {},
+    int mediaRestored = 0,
+  }) async {
+    final dynamic decoded;
+    try {
+      decoded = json.decode(jsonContent);
+    } catch (_) {
+      throw const FormatException('Invalid JSON backup format.');
+    }
+
+    final List<dynamic> rawList;
+    if (decoded is Map && decoded['memories'] is List) {
+      rawList = decoded['memories'] as List<dynamic>;
+    } else if (decoded is List) {
+      rawList = decoded;
+    } else {
+      throw const FormatException(
+        'Backup JSON must contain a "memories" array.',
+      );
+    }
+
+    final db = await database;
+    final existingRows = await db.query('memories', columns: ['id']);
+    final existingIds = existingRows
+        .map((row) => row['id']?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet();
+
+    var imported = 0;
+    var skipped = 0;
+    var failed = 0;
+
+    for (final item in rawList) {
+      if (item is! Map) {
+        failed++;
+        continue;
+      }
+      final map = Map<String, dynamic>.from(item);
+      final id = map['id']?.toString().trim() ?? '';
+      if (id.isEmpty) {
+        failed++;
+        continue;
+      }
+      if (existingIds.contains(id)) {
+        skipped++;
+        continue;
+      }
+
+      try {
+        // Normalize tags (supports comma-separated String or JSON List)
+        if (map['tags'] is List) {
+          map['tags'] = (map['tags'] as List)
+              .map((t) => t.toString().trim())
+              .where((t) => t.isNotEmpty)
+              .join(',');
+        }
+        // Normalize ai_analysis (supports JSON String or nested Map)
+        if (map['ai_analysis'] is Map) {
+          map['ai_analysis'] = json.encode(map['ai_analysis']);
+        }
+        // Remap media paths to extracted files inside imported_media/
+        final rawMedia = map['media_path']?.toString() ?? '';
+        if (rawMedia.trim().isNotEmpty && restoredMediaByName.isNotEmpty) {
+          final remapped = rawMedia
+              .split('|')
+              .map((p) => p.trim())
+              .where((p) => p.isNotEmpty)
+              .map((p) {
+            final name = basename(p.replaceAll('\\', '/'));
+            return restoredMediaByName[name] ?? p;
+          }).toList();
+          map['media_path'] = remapped.join('|');
+        }
+
+        final memory = Memory.fromMap(map);
+        await db.insert(
+          'memories',
+          memory.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        existingIds.add(id);
+        imported++;
+      } catch (_) {
+        failed++;
+      }
+    }
+
+    return VaultImportResult(
+      imported: imported,
+      skipped: skipped,
+      mediaRestored: mediaRestored,
+      failed: failed,
+    );
   }
 
   // --- SETTINGS OPERATIONS ---

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
@@ -19,9 +20,11 @@ class DataDiagnosticsSettingsPage extends StatefulWidget {
 
 class _DataDiagnosticsSettingsPageState
     extends State<DataDiagnosticsSettingsPage> {
+  static const _appChannel = MethodChannel('com.memorybox.memorybox/app_launcher');
   final _dbHelper = DBHelper();
 
   bool _isLoading = true;
+  bool _isImporting = false;
   int _memoryCount = 0;
   String _providerKey = 'github';
   String _modelName = '';
@@ -175,6 +178,174 @@ class _DataDiagnosticsSettingsPageState
     }
   }
 
+  Future<void> _showImportOptions() async {
+    if (_isImporting) return;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.upload_file_rounded, color: AppTheme.primary),
+            SizedBox(width: 10),
+            Text('Import Backup'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Restore a Memory Box backup (.zip with media or .json). Existing memories with matching IDs are skipped automatically.',
+              style: TextStyle(fontSize: 13.5),
+            ),
+            const SizedBox(height: 18),
+            ElevatedButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _importFromFile();
+              },
+              icon: const Icon(Icons.folder_open_rounded, color: Colors.white),
+              label: const Text('Choose Backup File (.zip / .json)'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primary,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _showPasteJsonDialog();
+              },
+              icon: const Icon(Icons.content_paste_rounded),
+              label: const Text('Paste JSON Backup'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _importFromFile() async {
+    setState(() => _isImporting = true);
+    String? tempPath;
+    try {
+      tempPath = await _appChannel.invokeMethod<String>('pickBackupFile');
+      if (tempPath == null || tempPath.isEmpty) {
+        return;
+      }
+      final file = File(tempPath);
+      final result = await _dbHelper.importVaultFromFile(file);
+      if (!mounted) return;
+      await _onImportComplete(result);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(
+        context,
+        message: 'Could not open backup file: ${e.message ?? e.code}',
+      );
+    } on FormatException catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(context, message: e.message);
+    } catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(
+        context,
+        message: 'Import failed: ${ErrorHandler.getUserMessage(e)}',
+      );
+    } finally {
+      if (tempPath != null && tempPath.isNotEmpty) {
+        try {
+          final f = File(tempPath);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+      if (mounted) setState(() => _isImporting = false);
+    }
+  }
+
+  Future<void> _showPasteJsonDialog() async {
+    final controller = TextEditingController();
+    final submitted = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Paste JSON Backup'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: TextField(
+            controller: controller,
+            maxLines: 8,
+            decoration: const InputDecoration(
+              hintText: 'Paste the JSON copied from Export JSON...',
+              border: OutlineInputBorder(),
+            ),
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primary,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Import'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (submitted == null || submitted.isEmpty || !mounted) return;
+
+    setState(() => _isImporting = true);
+    try {
+      final result = await _dbHelper.importVaultFromJson(submitted);
+      if (!mounted) return;
+      await _onImportComplete(result);
+    } on FormatException catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(context, message: e.message);
+    } catch (e) {
+      if (!mounted) return;
+      ErrorHandler.showErrorSnackBar(
+        context,
+        message: 'Import failed: ${ErrorHandler.getUserMessage(e)}',
+      );
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
+    }
+  }
+
+  Future<void> _onImportComplete(VaultImportResult result) async {
+    widget.onDataChanged?.call();
+    await _loadDiagnostics();
+    if (!mounted) return;
+
+    final parts = <String>[
+      '${result.imported} imported',
+      if (result.skipped > 0) '${result.skipped} skipped (already present)',
+      if (result.mediaRestored > 0) '${result.mediaRestored} media restored',
+      if (result.failed > 0) '${result.failed} could not be read',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Backup restored: ${parts.join(' · ')}'),
+        duration: const Duration(seconds: 5),
+      ),
+    );
+  }
+
   void _showExportPreviewDialog(String title, String content) {
     showDialog(
       context: context,
@@ -312,14 +483,14 @@ class _DataDiagnosticsSettingsPageState
                       color: AppTheme.primary, size: 22),
                   const SizedBox(width: 8),
                   Text(
-                    'Backup & Export',
+                    'Backup, Export & Import',
                     style: AppTheme.headlineMd.copyWith(fontSize: 18),
                   ),
                 ],
               ),
               const SizedBox(height: 6),
               Text(
-                'Save a full ZIP backup with Obsidian-ready Markdown notes (YAML frontmatter), JSON, and media — or export a single Markdown/JSON file.',
+                'Save a full ZIP backup with Obsidian-ready Markdown, JSON, and media — or restore from a previous .zip or .json backup.',
                 style: AppTheme.bodyMd.copyWith(
                   color: AppTheme.onSurfaceVariant,
                   fontSize: 12.5,
@@ -340,6 +511,38 @@ class _DataDiagnosticsSettingsPageState
                     padding: const EdgeInsets.symmetric(vertical: 15),
                     side: const BorderSide(color: AppTheme.outlineVariant),
                     backgroundColor: Colors.white.withValues(alpha: 0.5),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: _isImporting ? null : _showImportOptions,
+                  icon: _isImporting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.upload_file_rounded,
+                          color: Colors.white),
+                  label: Text(
+                    _isImporting
+                        ? 'Importing Backup...'
+                        : 'Import Backup (ZIP / JSON)',
+                    style: AppTheme.bodyMd.copyWith(color: Colors.white),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primary,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 15),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(AppTheme.radiusMd),
                     ),

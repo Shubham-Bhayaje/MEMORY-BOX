@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.ActivityCompat
@@ -17,6 +18,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
     companion object {
@@ -33,6 +35,7 @@ class MainActivity : FlutterFragmentActivity() {
         private const val MEDIA_PERMISSION_REQUEST_CODE = 4201
         private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 4202
         private const val LOCATION_PERMISSION_REQUEST_CODE = 4203
+        private const val PICK_BACKUP_REQUEST_CODE = 4204
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -40,6 +43,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var pendingMediaPermissionResult: MethodChannel.Result? = null
     private var pendingNotificationPermissionResult: MethodChannel.Result? = null
     private var pendingLocationPermissionResult: MethodChannel.Result? = null
+    private var pendingBackupPickerResult: MethodChannel.Result? = null
     private var widgetActionsChannel: MethodChannel? = null
     private var mainOverlayBridgeChannel: MethodChannel? = null
     private var attachedOverlayEngine: FlutterEngine? = null
@@ -66,14 +70,16 @@ class MainActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         Log.d(TAG, "configureFlutterEngine (SDK=${Build.VERSION.SDK_INT})")
 
-        // App launcher channel (existing)
+        // App launcher & utility channel
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_CHANNEL)
             .setMethodCallHandler { call, result ->
-                if (call.method == "bringToForeground") {
-                    bringToForeground()
-                    result.success(true)
-                } else {
-                    result.notImplemented()
+                when (call.method) {
+                    "bringToForeground" -> {
+                        bringToForeground()
+                        result.success(true)
+                    }
+                    "pickBackupFile" -> openBackupFilePicker(result)
+                    else -> result.notImplemented()
                 }
             }
 
@@ -653,6 +659,90 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun openBackupFilePicker(result: MethodChannel.Result) {
+        if (pendingBackupPickerResult != null) {
+            result.error("BUSY", "File picker is already open.", null)
+            return
+        }
+        pendingBackupPickerResult = result
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/json",
+                        "text/plain",
+                        "application/octet-stream",
+                    ),
+                )
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PICK_BACKUP_REQUEST_CODE)
+        } catch (e: Exception) {
+            val callback = pendingBackupPickerResult
+            pendingBackupPickerResult = null
+            callback?.error("PICKER_FAILED", e.message, null)
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) cursor.getString(idx) else null
+                    } else null
+                } ?: "backup"
+        } catch (_: Exception) {
+            "backup"
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_BACKUP_REQUEST_CODE) return
+
+        val callback = pendingBackupPickerResult
+        pendingBackupPickerResult = null
+        if (callback == null) return
+
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            callback.success(null)
+            return
+        }
+
+        Thread {
+            try {
+                val displayName = resolveDisplayName(uri)
+                val lower = displayName.lowercase()
+                val ext = when {
+                    lower.endsWith(".zip") -> ".zip"
+                    lower.endsWith(".json") -> ".json"
+                    else -> ""
+                }
+                val tempFile = File(cacheDir, "import_backup_${System.currentTimeMillis()}$ext")
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Could not open selected file.")
+                input.use { src ->
+                    tempFile.outputStream().use { dst ->
+                        src.copyTo(dst)
+                    }
+                }
+                mainHandler.post { callback.success(tempFile.absolutePath) }
+            } catch (e: Exception) {
+                mainHandler.post { callback.error("READ_FAILED", e.message, null) }
+            }
+        }.start()
+    }
+
     private fun bringToForeground() {
         Log.d(TAG, "bringToForeground called")
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -672,6 +762,8 @@ class MainActivity : FlutterFragmentActivity() {
         pendingNotificationPermissionResult = null
         pendingLocationPermissionResult?.success(false)
         pendingLocationPermissionResult = null
+        pendingBackupPickerResult?.success(null)
+        pendingBackupPickerResult = null
         super.onDestroy()
     }
 }
